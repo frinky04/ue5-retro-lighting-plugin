@@ -1,0 +1,17 @@
+# Unreal Engine build artifacts
+/Binaries/
+/Intermediate/
+/Saved/
+/DerivedDataCache/
+/Build/
+
+# Build tools / IDE metadata
+/.vs/
+/.vscode/
+/*.sln
+/*.suo
+/*.sdf
+/*.opensdf
+/*.opendb
+/*.sln.docstates
+

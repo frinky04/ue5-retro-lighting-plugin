@@ -1,0 +1,76 @@
+// RetroLighting — shared shading helpers.
+// Included by RetroLightingWorld.ush and by Custom nodes in generated material
+// functions/templates.
+#ifndef RETRO_LIGHTING_COMMON_USH
+#define RETRO_LIGHTING_COMMON_USH
+
+// SignedExponent >= 0 — Windowed: pow(saturate(1 - d/r), E). Compact pool.
+// SignedExponent <  0 — InverseSquare (GL fixed-function feel): a 1/d^2 hot
+//   core with a dim tail that fills the whole radius, windowed to zero at r.
+//   E = |SignedExponent| controls core tightness in both modes.
+float RetroFalloff(float Dist, float Radius, float SignedExponent)
+{
+	float R = max(Radius, 1.0);
+	float A = saturate(1.0 - Dist / R);
+	float E = max(abs(SignedExponent), 0.01);
+	if (SignedExponent >= 0.0)
+	{
+		return pow(A, E);
+	}
+	float Core = 2.0 * E * Dist / R;
+	return A * A / (1.0 + Core * Core);
+}
+
+// Light data texture layout (PF_A32B32G32R32F, MAX_RETRO_LIGHTS x 4):
+//   texel (i,0) = xyz world position, w = radius
+//   texel (i,1) = rgb Color*Intensity*StyleScale, a = signed falloff exponent
+//                 (sign selects the falloff mode, see RetroFalloff)
+//   texel (i,2) = x = vertical falloff scale (Z of the falloff delta is
+//                 multiplied by it — >1 squashes the light volume into a
+//                 disc, 0 = vertical cylinder), y = cos(inner cone half-angle),
+//                 z = cos(outer cone half-angle), w = spotlight flag (1 = cone)
+//   texel (i,3) = xyz world-space cone axis (unit), w = reserved
+//
+// Negative colors are anti-lights: instead of subtracting (which clips to a
+// black blob wherever local light is low), they darken PROPORTIONALLY —
+// DarkMul scales the total, so Intensity 1 removes all light at the center,
+// 0.3 removes 30%, fading with the same falloff.
+void RetroAccumulateDynamic(Texture2D LightTex, int NumLights, float3 WorldPos, out float3 Add, out float3 DarkMul)
+{
+	Add = 0;
+	DarkMul = 1;
+	int Count = min(NumLights, 64); // KEEP IN SYNC: MAX_RETRO_LIGHTS in RetroLightingSubsystem.h
+	for (int i = 0; i < Count; i++)
+	{
+		float4 PosR  = LightTex.Load(int3(i, 0, 0));
+		float4 Col   = LightTex.Load(int3(i, 1, 0));
+		float4 Extra = LightTex.Load(int3(i, 2, 0));
+		float3 Delta = WorldPos - PosR.xyz;
+
+		// Spotlight: gate by the angle between the cone axis and the light->surface
+		// direction, using the geometric (pre-vertical-squash) delta.
+		float Spot = 1.0;
+		if (Extra.w > 0.5)
+		{
+			float4 Axis = LightTex.Load(int3(i, 3, 0));
+			float3 L = Delta * rsqrt(max(dot(Delta, Delta), 1e-8));
+			float CosA = dot(L, Axis.xyz);
+			// smoothstep(cosOuter -> cosInner), safe when the edges coincide.
+			float T = saturate((CosA - Extra.z) / max(Extra.y - Extra.z, 1e-4));
+			Spot = T * T * (3.0 - 2.0 * T);
+		}
+
+		Delta.z *= Extra.x;
+		float Atten = RetroFalloff(length(Delta), PosR.w, Col.a) * Spot;
+		if (Col.r < 0.0 || Col.g < 0.0 || Col.b < 0.0)
+		{
+			DarkMul *= saturate(1.0 + Col.rgb * Atten);
+		}
+		else
+		{
+			Add += Col.rgb * Atten;
+		}
+	}
+}
+
+#endif // RETRO_LIGHTING_COMMON_USH

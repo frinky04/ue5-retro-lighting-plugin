@@ -1,0 +1,28 @@
+// RetroLighting — world-geometry entry point (fully dynamic).
+// Called from generated material functions and template materials.
+#ifndef RETRO_LIGHTING_WORLD_USH
+#define RETRO_LIGHTING_WORLD_USH
+
+#include "/Plugin/RetroLighting/RetroLightingCommon.ush"
+
+float3 RetroWorldLightingFromColor(
+	float3 Base,
+	Texture2D RetroLightData, float NumLights,
+	float3 GlobalAmbient, float3 WorldPos)
+{
+	float3 Add, DarkMul;
+	RetroAccumulateDynamic(RetroLightData, (int)NumLights, WorldPos, Add, DarkMul);
+	// Anti-lights darken the total proportionally via DarkMul.
+	return Base * max((GlobalAmbient + Add) * DarkMul, 0.0);
+}
+
+float3 RetroWorldLighting(
+	Texture2D Albedo, SamplerState AlbedoSampler, float2 UV0,
+	Texture2D RetroLightData, float NumLights,
+	float3 GlobalAmbient, float3 WorldPos)
+{
+	float3 Base = Albedo.SampleLevel(AlbedoSampler, UV0, 0).rgb;
+	return RetroWorldLightingFromColor(Base, RetroLightData, NumLights, GlobalAmbient, WorldPos);
+}
+
+#endif // RETRO_LIGHTING_WORLD_USH
