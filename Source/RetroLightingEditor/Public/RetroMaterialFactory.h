@@ -6,6 +6,7 @@
 
 class UMaterial;
 class UMaterialFunction;
+class UMaterialParameterCollection;
 class UTexture2D;
 
 /**
@@ -43,6 +44,9 @@ private:
 	static UMaterial* GetOrCreateMaterialAsset(const TCHAR* AssetName, bool& bOutCreated);
 	static UMaterialFunction* GetOrCreateMaterialFunctionAsset(const TCHAR* AssetName, bool& bOutCreated);
 	static UTexture2D* GetOrCreateBlackTexture();
+	/** Load MPC_RetroLightData, creating or repairing it to match the layout
+	    in RetroLightingChannel.h (existing parameter Ids are preserved). */
+	static UMaterialParameterCollection* GetOrCreateLightDataCollection();
 	static UMaterialFunction* GetOrCreateWorldFunction();
 	static void BuildWorldFunction(UMaterialFunction* Function);
 	static void BuildWorldMaterial(UMaterial* Material);

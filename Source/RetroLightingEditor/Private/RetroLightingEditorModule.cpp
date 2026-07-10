@@ -29,7 +29,9 @@ void FRetroLightingEditorModule::StartupModule()
 
 	// Mirror the active level viewport's Unlit view mode into the subsystem so
 	// editor worlds go fullbright in Unlit (our lighting is Unlit-shaded, so
-	// the stock view mode would otherwise show the same darkness).
+	// the stock view mode would otherwise show the same darkness). Checked
+	// every frame (two pointer reads); on a change the viewport is invalidated
+	// so non-realtime viewports redraw with the new ambient immediately.
 	ViewModeTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 		FTickerDelegate::CreateLambda([](float)
 		{
@@ -37,10 +39,17 @@ void FRetroLightingEditorModule::StartupModule()
 				CVarRetroFullbrightInUnlit.GetValueOnGameThread() != 0 &&
 				GCurrentLevelEditingViewportClient &&
 				GCurrentLevelEditingViewportClient->GetViewMode() == VMI_Unlit;
-			URetroLightingSubsystem::bEditorViewportUnlit = bUnlit;
+			if (URetroLightingSubsystem::bEditorViewportUnlit != bUnlit)
+			{
+				URetroLightingSubsystem::bEditorViewportUnlit = bUnlit;
+				if (GCurrentLevelEditingViewportClient)
+				{
+					GCurrentLevelEditingViewportClient->Invalidate();
+				}
+			}
 			return true;
 		}),
-		0.25f);
+		0.f);
 }
 
 void FRetroLightingEditorModule::ShutdownModule()

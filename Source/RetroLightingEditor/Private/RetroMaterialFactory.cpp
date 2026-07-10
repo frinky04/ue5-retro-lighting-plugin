@@ -1,6 +1,7 @@
 #include "RetroMaterialFactory.h"
 
 #include "RetroLighting.h"
+#include "RetroLightingChannel.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "ContentBrowserModule.h"
@@ -20,17 +21,16 @@
 #include "MaterialDomain.h"
 #include "MaterialShared.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialExpressionCollectionParameter.h"
 #include "Materials/MaterialExpressionCustom.h"
 #include "Materials/MaterialExpressionFunctionInput.h"
 #include "Materials/MaterialExpressionFunctionOutput.h"
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
-#include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
-#include "Materials/MaterialExpressionTextureObjectParameter.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
-#include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialFunction.h"
+#include "Materials/MaterialParameterCollection.h"
 #include "Misc/PackageName.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
@@ -54,19 +54,6 @@ namespace
 		}
 	}
 
-	UMaterialExpressionTextureObjectParameter* MakeFunctionTextureParam(
-		UMaterialFunction* Function, const TCHAR* Name, UTexture2D* Default, EMaterialSamplerType SamplerType, int32 X, int32 Y)
-	{
-		UMaterialExpressionTextureObjectParameter* Param = NewObject<UMaterialExpressionTextureObjectParameter>(Function);
-		Param->ParameterName = Name;
-		Param->Texture = Default;
-		Param->SamplerType = SamplerType;
-		Param->MaterialExpressionEditorX = X;
-		Param->MaterialExpressionEditorY = Y;
-		Function->GetExpressionCollection().AddExpression(Param);
-		return Param;
-	}
-
 	UMaterialExpressionTextureSampleParameter2D* MakeTextureSampleParam(
 		UMaterial* Mat, const TCHAR* Name, UTexture2D* Default, EMaterialSamplerType SamplerType, int32 X, int32 Y)
 	{
@@ -77,30 +64,6 @@ namespace
 		Param->MaterialExpressionEditorX = X;
 		Param->MaterialExpressionEditorY = Y;
 		Mat->GetExpressionCollection().AddExpression(Param);
-		return Param;
-	}
-
-	UMaterialExpressionScalarParameter* MakeFunctionScalarParam(
-		UMaterialFunction* Function, const TCHAR* Name, float Default, int32 X, int32 Y)
-	{
-		UMaterialExpressionScalarParameter* Param = NewObject<UMaterialExpressionScalarParameter>(Function);
-		Param->ParameterName = Name;
-		Param->DefaultValue = Default;
-		Param->MaterialExpressionEditorX = X;
-		Param->MaterialExpressionEditorY = Y;
-		Function->GetExpressionCollection().AddExpression(Param);
-		return Param;
-	}
-
-	UMaterialExpressionVectorParameter* MakeFunctionVectorParam(
-		UMaterialFunction* Function, const TCHAR* Name, const FLinearColor& Default, int32 X, int32 Y)
-	{
-		UMaterialExpressionVectorParameter* Param = NewObject<UMaterialExpressionVectorParameter>(Function);
-		Param->ParameterName = Name;
-		Param->DefaultValue = Default;
-		Param->MaterialExpressionEditorX = X;
-		Param->MaterialExpressionEditorY = Y;
-		Function->GetExpressionCollection().AddExpression(Param);
 		return Param;
 	}
 
@@ -345,6 +308,71 @@ UMaterialFunction* URetroMaterialFactory::GetOrCreateMaterialFunctionAsset(const
 	return NewObject<UMaterialFunction>(Package, FName(AssetName), RF_Public | RF_Standalone);
 }
 
+UMaterialParameterCollection* URetroMaterialFactory::GetOrCreateLightDataCollection()
+{
+	UMaterialParameterCollection* Collection =
+		LoadObject<UMaterialParameterCollection>(nullptr, RetroLightingChannel::GetCollectionPath());
+	bool bCreated = false;
+	if (!Collection)
+	{
+		UPackage* Package = CreatePackage(TEXT("/RetroLighting/MPC_RetroLightData"));
+		Collection = NewObject<UMaterialParameterCollection>(
+			Package, TEXT("MPC_RetroLightData"), RF_Public | RF_Standalone);
+		bCreated = true;
+	}
+
+	FString LayoutError;
+	const bool bLayoutValid = RetroLightingChannel::ValidateCollection(Collection, LayoutError);
+	if (!bLayoutValid)
+	{
+		// Rebuild to the layout in RetroLightingChannel.h, preserving the Ids
+		// of parameters that already exist so expression references survive.
+		const auto MakeParam = [Collection](const FName& Name, const FLinearColor& Default)
+		{
+			FCollectionVectorParameter Param;
+			Param.ParameterName = Name;
+			Param.DefaultValue = Default;
+			if (const FCollectionVectorParameter* Existing = Collection->GetVectorParameterByName(Name))
+			{
+				Param.Id = Existing->Id;
+			}
+			return Param;
+		};
+
+		TArray<FCollectionVectorParameter> NewParams;
+		NewParams.Reserve(RetroLightingChannel::NumVectorParameters());
+		// Meta default doubles as the "no subsystem writing" look for preview
+		// worlds (thumbnails, material editor): white ambient, zero lights.
+		NewParams.Add(MakeParam(RetroLightingChannel::GetMetaParamName(), FLinearColor(1.f, 1.f, 1.f, 0.f)));
+		for (int32 Entry = 0; Entry < MAX_RETRO_LIGHTS; ++Entry)
+		{
+			for (int32 Row = 0; Row < RETRO_LIGHT_DATA_ROWS; ++Row)
+			{
+				NewParams.Add(MakeParam(
+					RetroLightingChannel::GetLightRowParamName(Entry, Row), FLinearColor(0.f, 0.f, 0.f, 0.f)));
+			}
+		}
+
+		// PreEditChange snapshots the storage size so PostEditChange detects
+		// the layout change, rebuilds the uniform buffer struct, regenerates
+		// StateId, and recompiles referencing materials.
+		Collection->PreEditChange(nullptr);
+		Collection->ScalarParameters.Empty();
+		Collection->VectorParameters = MoveTemp(NewParams);
+		Collection->PostEditChange();
+
+		if (bCreated)
+		{
+			FAssetRegistryModule::AssetCreated(Collection);
+		}
+		SaveAssetPackage(Collection);
+		UE_LOG(LogRetroLighting, Log, TEXT("MPC_RetroLightData %s (%s)."),
+			bCreated ? TEXT("created") : TEXT("repaired"),
+			bCreated ? TEXT("new asset") : *LayoutError);
+	}
+	return Collection;
+}
+
 void URetroMaterialFactory::BuildWorldFunction(UMaterialFunction* Function)
 {
 	TMap<FName, FGuid> InputIds;
@@ -354,7 +382,7 @@ void URetroMaterialFactory::BuildWorldFunction(UMaterialFunction* Function)
 	Function->Description = TEXT("Applies RetroLighting world-geometry lighting to a caller-provided base color.");
 	Function->UserExposedCaption = TEXT("Retro World Lighting");
 
-	UTexture2D* Black = GetOrCreateBlackTexture();
+	UMaterialParameterCollection* Collection = GetOrCreateLightDataCollection();
 
 	UMaterialExpressionFunctionInput* BaseColor = MakeFunctionInput(
 		Function, InputIds, TEXT("BaseColor"), FunctionInput_Vector3,
@@ -362,25 +390,49 @@ void URetroMaterialFactory::BuildWorldFunction(UMaterialFunction* Function)
 	UMaterialExpressionFunctionInput* WorldPosition = MakeFunctionInput(
 		Function, InputIds, TEXT("WorldPosition"), FunctionInput_Vector3,
 		FVector4f(0.f, 0.f, 0.f, 0.f), 1, -950, -60);
-	UMaterialExpression* LightData = MakeFunctionTextureParam(
-		Function, TEXT("RetroLightData"), Black, SAMPLERTYPE_LinearColor, -950, 100);
-	UMaterialExpression* NumLights = MakeFunctionScalarParam(
-		Function, TEXT("NumLights"), 0.f, -950, 250);
-	UMaterialExpression* GlobalAmbient = MakeFunctionVectorParam(
-		Function, TEXT("GlobalAmbient"), FLinearColor::White, -950, 390);
+
+	// Referencing the collection through a normal node makes the material bind
+	// its uniform buffer (as MaterialCollection0) and hands the Custom node
+	// the Meta vector; the light rows are then indexed directly in HLSL.
+	UMaterialExpressionCollectionParameter* Meta = NewObject<UMaterialExpressionCollectionParameter>(Function);
+	Meta->Collection = Collection;
+	Meta->ParameterName = RetroLightingChannel::GetMetaParamName();
+	Meta->ParameterId = Collection->GetParameterId(Meta->ParameterName);
+	Meta->MaterialExpressionEditorX = -950;
+	Meta->MaterialExpressionEditorY = 100;
+	Function->GetExpressionCollection().AddExpression(Meta);
 
 	UMaterialExpressionCustom* Custom = NewObject<UMaterialExpressionCustom>(Function);
-	Custom->Description = TEXT("RetroWorldLightingFromColor");
+	Custom->Description = TEXT("RetroWorldLightingFromCollection");
 	Custom->OutputType = CMOT_Float3;
-	Custom->IncludeFilePaths.Add(TEXT("/Plugin/RetroLighting/RetroLightingWorld.ush"));
-	Custom->Code = TEXT(
-		"return RetroWorldLightingFromColor(BaseColor, RetroLightData, NumLights, GlobalAmbient, WorldPosition);");
+	Custom->IncludeFilePaths.Add(TEXT("/Plugin/RetroLighting/RetroLightingCommon.ush"));
+	// HACK SURFACE: indexes the collection's generated cbuffer directly —
+	// MPC_RetroLightData must be the first collection the material references
+	// so it compiles as MaterialCollection0. Layout + engine assumptions are
+	// documented in RetroLightingChannel.h.
+	Custom->Code = FString::Printf(TEXT(
+		"// GENERATED by URetroMaterialFactory (Tools > Retro Lighting > Create/Repair).\n"
+		"// Reads this world's MPC_RetroLightData instance straight out of its uniform\n"
+		"// buffer; see RetroLightingChannel.h for the layout and engine assumptions.\n"
+		"float3 Add = 0.0;\n"
+		"float3 DarkMul = 1.0;\n"
+		"int Count = min((int)round(Meta.a), %d);\n"
+		"for (int Idx = 0; Idx < Count; Idx++)\n"
+		"{\n"
+		"    int Base = 1 + Idx * %d;\n"
+		"    RetroAccumulateLight(\n"
+		"        MaterialCollection0.Vectors[Base + 0],\n"
+		"        MaterialCollection0.Vectors[Base + 1],\n"
+		"        MaterialCollection0.Vectors[Base + 2],\n"
+		"        MaterialCollection0.Vectors[Base + 3],\n"
+		"        WorldPosition, Add, DarkMul);\n"
+		"}\n"
+		"return BaseColor * max((Meta.rgb + Add) * DarkMul, 0.0);\n"),
+		MAX_RETRO_LIGHTS, RETRO_LIGHT_DATA_ROWS);
 	Custom->Inputs.Empty();
 	AddCustomInput(Custom, TEXT("BaseColor"), BaseColor);
-	AddCustomInput(Custom, TEXT("RetroLightData"), LightData);
-	AddCustomInput(Custom, TEXT("NumLights"), NumLights);
-	AddCustomInput(Custom, TEXT("GlobalAmbient"), GlobalAmbient);
 	AddCustomInput(Custom, TEXT("WorldPosition"), WorldPosition);
+	AddCustomInput(Custom, TEXT("Meta"), Meta);
 	Custom->MaterialExpressionEditorX = -460;
 	Custom->MaterialExpressionEditorY = 80;
 	Function->GetExpressionCollection().AddExpression(Custom);

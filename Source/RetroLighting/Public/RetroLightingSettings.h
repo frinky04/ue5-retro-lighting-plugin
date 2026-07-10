@@ -17,10 +17,6 @@ public:
 	//~ UDeveloperSettings
 	virtual FName GetCategoryName() const override { return FName(TEXT("Plugins")); }
 
-	/** Informational only in v1 — the actual cap is MAX_RETRO_LIGHTS (64); changing it requires a recompile. */
-	UPROPERTY(VisibleAnywhere, Config, Category = "Dynamic Lights")
-	int32 MaxDynamicLights = 64;
-
 	/**
 	 * Lights whose edge (view distance minus radius) is beyond this are faded
 	 * out and dropped from the light texture, freeing slots. 0 disables

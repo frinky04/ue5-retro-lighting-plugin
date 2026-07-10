@@ -4,17 +4,10 @@
 #include "RetroLightComponent.h"
 #include "RetroLightingSettings.h"
 
-#include "Components/ActorComponent.h"
-#include "Components/MeshComponent.h"
-#include "Engine/Engine.h"
-#include "Engine/StaticMesh.h"
-#include "Engine/Texture2D.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
-#include "Materials/Material.h"
-#include "Materials/MaterialInstanceDynamic.h"
-#include "RHITypes.h"
-#include "UObject/ObjectSaveContext.h"
+#include "Materials/MaterialParameterCollection.h"
+#include "Materials/MaterialParameterCollectionInstance.h"
 
 static TAutoConsoleVariable<int32> CVarRetroFullbright(
 	TEXT("RetroLighting.Fullbright"),
@@ -28,33 +21,6 @@ bool URetroLightingSubsystem::bEditorViewportUnlit = false;
 
 namespace RetroLighting
 {
-	static const TCHAR* WorldMasterPath = TEXT("/RetroLighting/M_RetroWorld.M_RetroWorld");
-	static const FName LightDataParam(TEXT("RetroLightData"));
-	static const FName NumLightsParam(TEXT("NumLights"));
-	static const FName GlobalAmbientParam(TEXT("GlobalAmbient"));
-
-	static bool HasGlobalParameterNamed(UMaterialInterface* Material, EMaterialParameterType Type, FName Name)
-	{
-		TArray<FMaterialParameterInfo> ParameterInfos;
-		TArray<FGuid> ParameterIds;
-		Material->GetAllParameterInfoOfType(Type, ParameterInfos, ParameterIds);
-		for (const FMaterialParameterInfo& ParameterInfo : ParameterInfos)
-		{
-			if (ParameterInfo.Name == Name && ParameterInfo.Association == GlobalParameter)
-			{
-				return true;
-			}
-		}
-		return false;
-	}
-
-	static bool HasRetroRuntimeParameters(UMaterialInterface* Material)
-	{
-		return HasGlobalParameterNamed(Material, EMaterialParameterType::Texture, LightDataParam) &&
-			HasGlobalParameterNamed(Material, EMaterialParameterType::Scalar, NumLightsParam) &&
-			HasGlobalParameterNamed(Material, EMaterialParameterType::Vector, GlobalAmbientParam);
-	}
-
 	static FLinearColor GetEffectiveGlobalAmbient(const UWorld* World)
 	{
 		bool bFullbright = CVarRetroFullbright.GetValueOnGameThread() != 0;
@@ -65,138 +31,50 @@ namespace RetroLighting
 #endif
 		return bFullbright ? FLinearColor::White : GetDefault<URetroLightingSettings>()->GlobalAmbient;
 	}
-
-	static bool IsRetroMaterial(UMaterialInterface* Material)
-	{
-		if (!Material)
-		{
-			return false;
-		}
-		UMaterial* Base = Material->GetMaterial();
-		if (!Base)
-		{
-			return false;
-		}
-		const FString BasePath = Base->GetPathName();
-		return BasePath == WorldMasterPath || HasRetroRuntimeParameters(Material);
-	}
-
-#if WITH_EDITOR
-	static UMaterialInterface* GetPersistentMaterialForAsset(UMaterialInterface* Material)
-	{
-		if (UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(Material))
-		{
-			return MID->Parent ? MID->Parent.Get() : MID->GetMaterial();
-		}
-		return Material;
-	}
-#endif
 }
 
 void URetroLightingSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
-	CreateLightDataTexture();
-	RenderStateDirtyHandle = UActorComponent::MarkRenderStateDirtyEvent.AddUObject(
-		this, &URetroLightingSubsystem::OnRenderStateDirty);
-
-#if WITH_EDITOR
-	if (GetWorld() && GetWorld()->WorldType == EWorldType::Editor)
-	{
-		PropertyChangedHandle = FCoreUObjectDelegates::OnObjectPropertyChanged.AddLambda(
-			[this](UObject* Object, FPropertyChangedEvent&) { OnEditorObjectChanged(Object); });
-		TransactedHandle = FCoreUObjectDelegates::OnObjectTransacted.AddLambda(
-			[this](UObject* Object, const FTransactionObjectEvent&) { OnEditorObjectChanged(Object); });
-		if (GEngine)
-		{
-			LevelActorAddedHandle = GEngine->OnLevelActorAdded().AddLambda(
-				[this](AActor* Actor) { OnEditorObjectChanged(Actor); });
-		}
-		ObjectPreSaveHandle = FCoreUObjectDelegates::OnObjectPreSave.AddUObject(
-			this, &URetroLightingSubsystem::OnObjectPreSave);
-	}
-#endif
+	ResolveCollection();
 }
 
 void URetroLightingSubsystem::Deinitialize()
 {
-	UActorComponent::MarkRenderStateDirtyEvent.Remove(RenderStateDirtyHandle);
-	if (UWorld* World = GetWorld())
-	{
-		World->RemoveOnActorSpawnedHandler(ActorSpawnedHandle);
-	}
-
-#if WITH_EDITOR
-	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(PropertyChangedHandle);
-	FCoreUObjectDelegates::OnObjectTransacted.Remove(TransactedHandle);
-	if (GEngine)
-	{
-		GEngine->OnLevelActorAdded().Remove(LevelActorAddedHandle);
-	}
-	FCoreUObjectDelegates::OnObjectPreSave.Remove(ObjectPreSaveHandle);
-#endif
 	RegisteredLights.Empty();
-	RegisteredMIDs.Empty();
-	LightDataTexture = nullptr;
+	LightDataCollection = nullptr;
 	Super::Deinitialize();
 }
 
-#if WITH_EDITOR
-void URetroLightingSubsystem::OnEditorObjectChanged(UObject* Object)
+void URetroLightingSubsystem::ResolveCollection()
 {
-	// Only edits that can introduce an unwrapped retro material matter.
-	if (Object && (Object->IsA<UMeshComponent>() || Object->IsA<AActor>() || Object->IsA<UMaterialInterface>()))
+	LightDataCollection = LoadObject<UMaterialParameterCollection>(nullptr, RetroLightingChannel::GetCollectionPath());
+	if (!LightDataCollection)
 	{
-		// Defer a full frame: tools like Scythe fire many changes mid-frame
-		// and need to finish their own rebuild before we wrap materials.
-		// (2 = the current/imminent tick decrements, the following tick scans.)
-		PendingEditorScanTicks = 2;
-	}
-}
-
-void URetroLightingSubsystem::OnObjectPreSave(UObject* Object, FObjectPreSaveContext SaveContext)
-{
-	UStaticMesh* StaticMesh = Cast<UStaticMesh>(Object);
-	if (!StaticMesh || SaveContext.IsCooking())
-	{
+		if (!bWarnedMissingCollection)
+		{
+			bWarnedMissingCollection = true;
+			UE_LOG(LogRetroLighting, Warning,
+				TEXT("MPC_RetroLightData not found (%s) — run Tools > Retro Lighting > Create/Repair Retro Material Assets. Lighting data will not update until it exists."),
+				RetroLightingChannel::GetCollectionPath());
+		}
 		return;
 	}
 
-	// Tools like Scythe can copy component override materials into a new mesh.
-	// Swap our editor-preview MIDs back to persistent assets before validation.
-	TArray<FStaticMaterial> StaticMaterials = StaticMesh->GetStaticMaterials();
-	bool bChanged = false;
-	for (FStaticMaterial& StaticMaterial : StaticMaterials)
+	// Startup self-test for the hack surface (see RetroLightingChannel.h): the
+	// generated shader code indexes the collection's uniform buffer by layout,
+	// so a drifted asset must fail loudly instead of lighting garbage.
+	FString LayoutError;
+	if (!RetroLightingChannel::ValidateCollection(LightDataCollection, LayoutError))
 	{
-		if (UMaterialInterface* Replacement =
-			RetroLighting::GetPersistentMaterialForAsset(StaticMaterial.MaterialInterface))
-		{
-			if (Replacement != StaticMaterial.MaterialInterface)
-			{
-				StaticMaterial.MaterialInterface = Replacement;
-				bChanged = true;
-			}
-		}
-		if (UMaterialInterface* Replacement =
-			RetroLighting::GetPersistentMaterialForAsset(StaticMaterial.OverlayMaterialInterface))
-		{
-			if (Replacement != StaticMaterial.OverlayMaterialInterface)
-			{
-				StaticMaterial.OverlayMaterialInterface = Replacement;
-				bChanged = true;
-			}
-		}
-	}
-
-	if (bChanged)
-	{
-		StaticMesh->SetStaticMaterials(StaticMaterials);
-		UE_LOG(LogRetroLighting, Verbose,
-			TEXT("Replaced dynamic material instance(s) on static mesh '%s' before save."),
-			*StaticMesh->GetPathName());
+		UE_LOG(LogRetroLighting, Error,
+			TEXT("MPC_RetroLightData layout mismatch (%s) — run Tools > Retro Lighting > Create/Repair Retro Material Assets. Lighting data disabled for world '%s'."),
+			*LayoutError, *GetNameSafe(GetWorld()));
+		LightDataCollection = nullptr;
 	}
 }
 
+#if WITH_EDITOR
 void URetroLightingSubsystem::RefreshEditorLights()
 {
 	UWorld* World = GetWorld();
@@ -234,14 +112,6 @@ bool URetroLightingSubsystem::DoesSupportWorldType(const EWorldType::Type WorldT
 	return WorldType == EWorldType::Game || WorldType == EWorldType::PIE || WorldType == EWorldType::Editor;
 }
 
-void URetroLightingSubsystem::OnWorldBeginPlay(UWorld& InWorld)
-{
-	Super::OnWorldBeginPlay(InWorld);
-	SetupWorldMaterials();
-	ActorSpawnedHandle = InWorld.AddOnActorSpawnedHandler(
-		FOnActorSpawned::FDelegate::CreateUObject(this, &URetroLightingSubsystem::OnActorSpawned));
-}
-
 TStatId URetroLightingSubsystem::GetStatId() const
 {
 	RETURN_QUICK_DECLARE_CYCLE_STAT(URetroLightingSubsystem, STATGROUP_Tickables);
@@ -260,106 +130,6 @@ void URetroLightingSubsystem::UnregisterLight(URetroLightComponent* Light)
 	RegisteredLights.Remove(Light);
 }
 
-void URetroLightingSubsystem::RegisterMaterial(UMaterialInstanceDynamic* MID)
-{
-	if (!MID || RegisteredMIDs.Contains(MID))
-	{
-		return;
-	}
-	RegisteredMIDs.Add(MID);
-	PushParametersToMID(MID);
-}
-
-void URetroLightingSubsystem::PushParametersToMID(UMaterialInstanceDynamic* MID) const
-{
-	if (LightDataTexture)
-	{
-		MID->SetTextureParameterValue(RetroLighting::LightDataParam, LightDataTexture);
-	}
-	MID->SetScalarParameterValue(RetroLighting::NumLightsParam, static_cast<float>(FMath::Max(LastNumLights, 0)));
-	MID->SetVectorParameterValue(RetroLighting::GlobalAmbientParam, RetroLighting::GetEffectiveGlobalAmbient(GetWorld()));
-}
-
-void URetroLightingSubsystem::CreateLightDataTexture()
-{
-	LightDataTexture = UTexture2D::CreateTransient(MAX_RETRO_LIGHTS, RETRO_LIGHT_TEXTURE_ROWS, PF_A32B32G32R32F);
-	if (LightDataTexture)
-	{
-		LightDataTexture->SRGB = false;
-		LightDataTexture->Filter = TF_Nearest;
-		LightDataTexture->NeverStream = true;
-		LightDataTexture->UpdateResource();
-	}
-}
-
-void URetroLightingSubsystem::SetupWorldMaterials()
-{
-	UWorld* World = GetWorld();
-	if (!World)
-	{
-		return;
-	}
-
-	for (TActorIterator<AActor> It(World); It; ++It)
-	{
-		SetupActorMaterials(*It);
-	}
-}
-
-void URetroLightingSubsystem::SetupActorMaterials(AActor* Actor)
-{
-	if (!IsValid(Actor) || Actor->IsActorBeingDestroyed() || Actor->GetWorld() != GetWorld())
-	{
-		return;
-	}
-
-	TInlineComponentArray<UMeshComponent*> MeshComponents(Actor);
-	for (UMeshComponent* MeshComponent : MeshComponents)
-	{
-		SetupMeshMaterials(MeshComponent);
-	}
-}
-
-void URetroLightingSubsystem::SetupMeshMaterials(UMeshComponent* MeshComponent)
-{
-	if (!IsValid(MeshComponent) || MeshComponent->GetWorld() != GetWorld())
-	{
-		return;
-	}
-
-	for (int32 Slot = 0; Slot < MeshComponent->GetNumMaterials(); ++Slot)
-	{
-		UMaterialInterface* Material = MeshComponent->GetMaterial(Slot);
-		if (!RetroLighting::IsRetroMaterial(Material))
-		{
-			continue;
-		}
-		if (UMaterialInstanceDynamic* ExistingMID = Cast<UMaterialInstanceDynamic>(Material))
-		{
-			RegisterMaterial(ExistingMID);
-		}
-		else
-		{
-			UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Material, MeshComponent);
-			MeshComponent->SetMaterial(Slot, MID);
-			RegisterMaterial(MID);
-		}
-	}
-}
-
-void URetroLightingSubsystem::OnActorSpawned(AActor* Actor)
-{
-	SetupActorMaterials(Actor);
-}
-
-void URetroLightingSubsystem::OnRenderStateDirty(UActorComponent& Component)
-{
-	if (GetWorld() && GetWorld()->WorldType != EWorldType::Editor)
-	{
-		SetupMeshMaterials(Cast<UMeshComponent>(&Component));
-	}
-}
-
 void URetroLightingSubsystem::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
@@ -372,83 +142,49 @@ void URetroLightingSubsystem::Tick(float DeltaTime)
 
 	StyleClock += DeltaTime;
 
-	// Editor worlds have no BeginPlay; re-scan periodically so retro materials
-	// assigned or added while editing pick up the light data without a bake/PIE.
+	// Editor worlds have no BeginPlay; re-scan periodically so lights edited
+	// while editing update without a PIE round-trip.
 	if (World->WorldType == EWorldType::Editor)
 	{
-		EditorSetupCountdown -= DeltaTime;
-#if WITH_EDITOR
-		// Event-triggered scans run one frame late (see OnEditorObjectChanged).
-		if (PendingEditorScanTicks > 0 && --PendingEditorScanTicks == 0)
+		EditorRescanCountdown -= DeltaTime;
+		if (EditorRescanCountdown <= 0.f)
 		{
-			EditorSetupCountdown = 0.f;
-		}
-#endif
-		if (EditorSetupCountdown <= 0.f)
-		{
-			EditorSetupCountdown = 1.f;
+			EditorRescanCountdown = 1.f;
 #if WITH_EDITOR
 			RefreshEditorLights();
-#endif
-			SetupWorldMaterials();
-		}
-	}
-
-	if (!LightDataTexture || !LightDataTexture->GetResource())
-	{
-		CreateLightDataTexture();
-		for (auto It = RegisteredMIDs.CreateIterator(); It; ++It)
-		{
-			if (UMaterialInstanceDynamic* MID = It->Get())
+			if (!LightDataCollection)
 			{
-				PushParametersToMID(MID);
+				// The factory may have created the asset since Initialize.
+				ResolveCollection();
 			}
+#endif
 		}
 	}
 
-	const int32 PrevNumLights = LastNumLights;
 	UploadLightData();
-
-	// Prune dead MIDs and push cheap params when they change.
-	const FLinearColor GlobalAmbient = RetroLighting::GetEffectiveGlobalAmbient(World);
-	const bool bNumLightsChanged = (LastNumLights != PrevNumLights);
-	const bool bAmbientChanged = !GlobalAmbient.Equals(LastGlobalAmbient);
-	for (auto It = RegisteredMIDs.CreateIterator(); It; ++It)
-	{
-		UMaterialInstanceDynamic* MID = It->Get();
-		if (!MID)
-		{
-			It.RemoveCurrent();
-			continue;
-		}
-		if (bNumLightsChanged)
-		{
-			MID->SetScalarParameterValue(RetroLighting::NumLightsParam, static_cast<float>(LastNumLights));
-		}
-		if (bAmbientChanged)
-		{
-			MID->SetVectorParameterValue(RetroLighting::GlobalAmbientParam, GlobalAmbient);
-		}
-	}
-	LastGlobalAmbient = GlobalAmbient;
 }
 
 void URetroLightingSubsystem::UploadLightData()
 {
-	if (!LightDataTexture)
+	UWorld* World = GetWorld();
+	if (!World || !LightDataCollection)
+	{
+		return;
+	}
+	UMaterialParameterCollectionInstance* Instance = World->GetParameterCollectionInstance(LightDataCollection);
+	if (!Instance)
 	{
 		return;
 	}
 
 	// Gather enabled runtime lights, fade them out by view distance to free
-	// slots, and fill the texture nearest-first when the budget overflows.
+	// slots, and fill the channel nearest-first when the budget overflows.
 	const URetroLightingSettings* Settings = GetDefault<URetroLightingSettings>();
 	const float CullDistance = Settings->LightCullDistance;
 	const float FadeBand = FMath::Max(Settings->LightFadeBand, 1.f);
 
-	UWorld* World = GetWorld();
 	FVector ViewOrigin = FVector::ZeroVector;
-	const bool bHasView = World && World->ViewLocationsRenderedLastFrame.Num() > 0;
+	const bool bHasView = World->ViewLocationsRenderedLastFrame.Num() > 0;
 	if (bHasView)
 	{
 		ViewOrigin = World->ViewLocationsRenderedLastFrame[0];
@@ -501,10 +237,16 @@ void URetroLightingSubsystem::UploadLightData()
 	// Nearest lights win the slots.
 	Candidates.Sort([](const FCandidate& A, const FCandidate& B) { return A.EdgeDistance < B.EdgeDistance; });
 
+	// Setting a parameter is a no-op when the value is unchanged, and changed
+	// values batch into ONE deferred uniform buffer update per frame — so the
+	// whole frame's data (rows + Meta count) lands atomically.
+	const auto SetRow = [Instance](int32 Entry, int32 Row, const FLinearColor& Value)
+	{
+		Instance->SetVectorParameterValue(RetroLightingChannel::GetLightRowParamName(Entry, Row), Value);
+	};
+
 	int32 NumLights = 0;
 	int32 NumSkipped = 0;
-	FVector4f* Data = new FVector4f[MAX_RETRO_LIGHTS * RETRO_LIGHT_TEXTURE_ROWS];
-	FMemory::Memzero(Data, sizeof(FVector4f) * MAX_RETRO_LIGHTS * RETRO_LIGHT_TEXTURE_ROWS);
 
 	// Entries in the last RankFadeBand slots scale toward zero, so when the
 	// budget overflows the farthest lights dim away instead of popping when
@@ -528,7 +270,6 @@ void URetroLightingSubsystem::UploadLightData()
 			: 1.f;
 
 		const FVector Pos = Light->GetComponentLocation();
-		const FVector4f PosF(static_cast<float>(Pos.X), static_cast<float>(Pos.Y), static_cast<float>(Pos.Z), 0.f);
 		const float StyleScale = Light->EvaluateStyle(StyleClock);
 		const float Sign = Light->bNegative ? -1.f : 1.f;
 		const FLinearColor Col = Light->Color * (Light->Intensity * StyleScale * Candidate.Fade * RankFade * Sign);
@@ -540,15 +281,13 @@ void URetroLightingSubsystem::UploadLightData()
 		const float CosInner = Light->bSpotlight ? Light->GetSpotCosInner() : 1.f;
 		const float CosOuter = Light->bSpotlight ? Light->GetSpotCosOuter() : 1.f;
 		const FVector Dir = Light->GetSpotDirection();
-		const FVector4f DirF(static_cast<float>(Dir.X), static_cast<float>(Dir.Y), static_cast<float>(Dir.Z), 0.f);
 
-		// Row 0 = position + radius, row 1 = premultiplied color + signed falloff
-		// exponent, row 2 = extras (x = vertical falloff, yzw = spot cone),
-		// row 3 = cone axis.
-		Data[NumLights] = FVector4f(PosF.X, PosF.Y, PosF.Z, Light->Radius);
-		Data[MAX_RETRO_LIGHTS + NumLights] = FVector4f(Col.R, Col.G, Col.B, SignedExponent);
-		Data[MAX_RETRO_LIGHTS * 2 + NumLights] = FVector4f(Light->VerticalFalloff, CosInner, CosOuter, SpotFlag);
-		Data[MAX_RETRO_LIGHTS * 3 + NumLights] = DirF;
+		SetRow(NumLights, 0, FLinearColor(
+			static_cast<float>(Pos.X), static_cast<float>(Pos.Y), static_cast<float>(Pos.Z), Light->Radius));
+		SetRow(NumLights, 1, FLinearColor(Col.R, Col.G, Col.B, SignedExponent));
+		SetRow(NumLights, 2, FLinearColor(Light->VerticalFalloff, CosInner, CosOuter, SpotFlag));
+		SetRow(NumLights, 3, FLinearColor(
+			static_cast<float>(Dir.X), static_cast<float>(Dir.Y), static_cast<float>(Dir.Z), 0.f));
 		++NumLights;
 
 		if (Light->bAmbientLight)
@@ -557,11 +296,12 @@ void URetroLightingSubsystem::UploadLightData()
 			// spotlights, centered where the beam lands instead of at the fixture.
 			const FLinearColor AmbCol = Col * Light->AmbientIntensityScale;
 			const FVector AmbPos = Light->GetAmbientWashLocation();
-			Data[NumLights] = FVector4f(
+			SetRow(NumLights, 0, FLinearColor(
 				static_cast<float>(AmbPos.X), static_cast<float>(AmbPos.Y), static_cast<float>(AmbPos.Z),
-				Light->Radius * Light->AmbientRadiusScale);
-			Data[MAX_RETRO_LIGHTS + NumLights] = FVector4f(AmbCol.R, AmbCol.G, AmbCol.B, SignedExponent);
-			Data[MAX_RETRO_LIGHTS * 2 + NumLights] = FVector4f(Light->VerticalFalloff, 1.f, 1.f, 0.f);
+				Light->Radius * Light->AmbientRadiusScale));
+			SetRow(NumLights, 1, FLinearColor(AmbCol.R, AmbCol.G, AmbCol.B, SignedExponent));
+			SetRow(NumLights, 2, FLinearColor(Light->VerticalFalloff, 1.f, 1.f, 0.f));
+			SetRow(NumLights, 3, FLinearColor(0.f, 0.f, 0.f, 0.f));
 			++NumLights;
 		}
 	}
@@ -571,25 +311,12 @@ void URetroLightingSubsystem::UploadLightData()
 		bWarnedTooManyLights = true;
 		UE_LOG(LogRetroLighting, Warning,
 			TEXT("Retro light slots exhausted in world '%s' — %d in-range light(s) dropped (cap %d entries; ambient companions use two)."),
-			*GetNameSafe(GetWorld()), NumSkipped, MAX_RETRO_LIGHTS);
+			*GetNameSafe(World), NumSkipped, MAX_RETRO_LIGHTS);
 	}
 
-	LastNumLights = NumLights;
-
-	FUpdateTextureRegion2D* Region = new FUpdateTextureRegion2D(0, 0, 0, 0, MAX_RETRO_LIGHTS, RETRO_LIGHT_TEXTURE_ROWS);
-	LightDataTexture->UpdateTextureRegions(
-		0, 1, Region,
-		MAX_RETRO_LIGHTS * sizeof(FVector4f), sizeof(FVector4f),
-		reinterpret_cast<uint8*>(Data),
-		[](uint8* SrcData, const FUpdateTextureRegion2D* Regions)
-		{
-			delete[] reinterpret_cast<FVector4f*>(SrcData);
-			delete Regions;
-		});
-}
-
-FLinearColor URetroLightingSubsystem::SampleAmbient(const FVector& WorldPos) const
-{
-	// Fully dynamic lighting: the whole-object ambient is the project floor.
-	return GetDefault<URetroLightingSettings>()->GlobalAmbient;
+	// Meta last: rgb = effective ambient, a = entry count. Stale rows past the
+	// count are never read by the shader, so they don't need zeroing.
+	const FLinearColor GlobalAmbient = RetroLighting::GetEffectiveGlobalAmbient(World);
+	Instance->SetVectorParameterValue(RetroLightingChannel::GetMetaParamName(),
+		FLinearColor(GlobalAmbient.R, GlobalAmbient.G, GlobalAmbient.B, static_cast<float>(NumLights)));
 }
