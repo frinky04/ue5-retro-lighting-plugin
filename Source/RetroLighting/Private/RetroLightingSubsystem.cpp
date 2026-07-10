@@ -4,6 +4,7 @@
 #include "RetroLightComponent.h"
 #include "RetroLightingSettings.h"
 
+#include "Components/ActorComponent.h"
 #include "Components/MeshComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/StaticMesh.h"
@@ -96,6 +97,8 @@ void URetroLightingSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
 	CreateLightDataTexture();
+	RenderStateDirtyHandle = UActorComponent::MarkRenderStateDirtyEvent.AddUObject(
+		this, &URetroLightingSubsystem::OnRenderStateDirty);
 
 #if WITH_EDITOR
 	if (GetWorld() && GetWorld()->WorldType == EWorldType::Editor)
@@ -117,6 +120,12 @@ void URetroLightingSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void URetroLightingSubsystem::Deinitialize()
 {
+	UActorComponent::MarkRenderStateDirtyEvent.Remove(RenderStateDirtyHandle);
+	if (UWorld* World = GetWorld())
+	{
+		World->RemoveOnActorSpawnedHandler(ActorSpawnedHandle);
+	}
+
 #if WITH_EDITOR
 	FCoreUObjectDelegates::OnObjectPropertyChanged.Remove(PropertyChangedHandle);
 	FCoreUObjectDelegates::OnObjectTransacted.Remove(TransactedHandle);
@@ -229,6 +238,8 @@ void URetroLightingSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 {
 	Super::OnWorldBeginPlay(InWorld);
 	SetupWorldMaterials();
+	ActorSpawnedHandle = InWorld.AddOnActorSpawnedHandler(
+		FOnActorSpawned::FDelegate::CreateUObject(this, &URetroLightingSubsystem::OnActorSpawned));
 }
 
 TStatId URetroLightingSubsystem::GetStatId() const
@@ -291,28 +302,61 @@ void URetroLightingSubsystem::SetupWorldMaterials()
 
 	for (TActorIterator<AActor> It(World); It; ++It)
 	{
-		TInlineComponentArray<UMeshComponent*> MeshComps(*It);
-		for (UMeshComponent* Comp : MeshComps)
+		SetupActorMaterials(*It);
+	}
+}
+
+void URetroLightingSubsystem::SetupActorMaterials(AActor* Actor)
+{
+	if (!IsValid(Actor) || Actor->IsActorBeingDestroyed() || Actor->GetWorld() != GetWorld())
+	{
+		return;
+	}
+
+	TInlineComponentArray<UMeshComponent*> MeshComponents(Actor);
+	for (UMeshComponent* MeshComponent : MeshComponents)
+	{
+		SetupMeshMaterials(MeshComponent);
+	}
+}
+
+void URetroLightingSubsystem::SetupMeshMaterials(UMeshComponent* MeshComponent)
+{
+	if (!IsValid(MeshComponent) || MeshComponent->GetWorld() != GetWorld())
+	{
+		return;
+	}
+
+	for (int32 Slot = 0; Slot < MeshComponent->GetNumMaterials(); ++Slot)
+	{
+		UMaterialInterface* Material = MeshComponent->GetMaterial(Slot);
+		if (!RetroLighting::IsRetroMaterial(Material))
 		{
-			for (int32 Slot = 0; Slot < Comp->GetNumMaterials(); ++Slot)
-			{
-				UMaterialInterface* Mat = Comp->GetMaterial(Slot);
-				if (!RetroLighting::IsRetroMaterial(Mat))
-				{
-					continue;
-				}
-				if (UMaterialInstanceDynamic* ExistingMID = Cast<UMaterialInstanceDynamic>(Mat))
-				{
-					RegisterMaterial(ExistingMID);
-				}
-				else
-				{
-					UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Mat, Comp);
-					Comp->SetMaterial(Slot, MID);
-					RegisterMaterial(MID);
-				}
-			}
+			continue;
 		}
+		if (UMaterialInstanceDynamic* ExistingMID = Cast<UMaterialInstanceDynamic>(Material))
+		{
+			RegisterMaterial(ExistingMID);
+		}
+		else
+		{
+			UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Material, MeshComponent);
+			MeshComponent->SetMaterial(Slot, MID);
+			RegisterMaterial(MID);
+		}
+	}
+}
+
+void URetroLightingSubsystem::OnActorSpawned(AActor* Actor)
+{
+	SetupActorMaterials(Actor);
+}
+
+void URetroLightingSubsystem::OnRenderStateDirty(UActorComponent& Component)
+{
+	if (GetWorld() && GetWorld()->WorldType != EWorldType::Editor)
+	{
+		SetupMeshMaterials(Cast<UMeshComponent>(&Component));
 	}
 }
 

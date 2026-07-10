@@ -4,8 +4,11 @@
 #include "Subsystems/WorldSubsystem.h"
 #include "RetroLightingSubsystem.generated.h"
 
+class AActor;
+class UActorComponent;
 class URetroLightComponent;
 class UMaterialInstanceDynamic;
+class UMeshComponent;
 class UTexture2D;
 class FObjectPreSaveContext;
 
@@ -66,6 +69,10 @@ private:
 	void CreateLightDataTexture();
 	void UploadLightData();
 	void PushParametersToMID(UMaterialInstanceDynamic* MID) const;
+	void SetupActorMaterials(AActor* Actor);
+	void SetupMeshMaterials(UMeshComponent* MeshComponent);
+	void OnActorSpawned(AActor* Actor);
+	void OnRenderStateDirty(UActorComponent& Component);
 
 	TArray<TWeakObjectPtr<URetroLightComponent>> RegisteredLights;
 	TArray<TWeakObjectPtr<UMaterialInstanceDynamic>> RegisteredMIDs;
@@ -81,6 +88,8 @@ private:
 	    editor events (property edits, actor adds, undo/redo) pull the next scan
 	    forward so preview reacts near-instantly; starts due immediately. */
 	float EditorSetupCountdown = 0.f;
+	FDelegateHandle ActorSpawnedHandle;
+	FDelegateHandle RenderStateDirtyHandle;
 
 #if WITH_EDITOR
 	/** Event-triggered scans wait this many ticks so editing tools (e.g.
