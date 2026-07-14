@@ -7,6 +7,7 @@
 class URetroLightComponent;
 class UBillboardComponent;
 class UArrowComponent;
+class UTexture2D;
 
 /** Placeable retro light. Root = URetroLightComponent plus an editor-only sprite. */
 UCLASS(ClassGroup = (RetroLighting), meta = (DisplayName = "Retro Light"))
@@ -18,7 +19,7 @@ public:
 	ARetroLight();
 
 #if WITH_EDITOR
-	/** Show the aiming arrow only while the light is in spotlight mode. */
+	/** Show the aiming arrow only for spotlights; swap the sprite for capture-only lights. */
 	virtual void OnConstruction(const FTransform& Transform) override;
 #endif
 
@@ -33,5 +34,13 @@ private:
 	/** Editor-only cone-axis indicator, visible only for spotlights. */
 	UPROPERTY()
 	TObjectPtr<UArrowComponent> ArrowComponent;
+
+	/** Sprite for lights every camera sees. */
+	UPROPERTY()
+	TObjectPtr<UTexture2D> LightSprite;
+
+	/** Sprite for lights with Main View cleared (visible only to matching captures). */
+	UPROPERTY()
+	TObjectPtr<UTexture2D> CaptureOnlySprite;
 #endif
 };

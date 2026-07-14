@@ -66,6 +66,24 @@ class UMaterialParameterCollection;
  *    (ParameterCollection.cpp, UpdateRenderState/DeferredUpdateRenderState).
  *    Worlds without a URetroLightingSubsystem (asset previews, thumbnails)
  *    render with the collection defaults: white ambient, zero lights.
+ *
+ * 5. Per-view lighting (URetroSceneCapture2D) relies on a manual
+ *    USceneCaptureComponent2D::CaptureScene() seeing same-frame collection
+ *    writes: CaptureScene calls World->SendAllEndOfFrameUpdates() before it
+ *    renders, and SendAllEndOfFrameUpdates calls
+ *    FlushDeferredParameterCollectionInstanceUpdates(), which pushes every
+ *    pending instance update to the render thread ahead of the capture's
+ *    render commands. So "write capture data -> CaptureScene() -> write main
+ *    data back" gives the capture (and only the capture) the swapped-in
+ *    lights; the restore rides the ordinary end-of-frame flush.
+ *      Engine\Source\Runtime\Engine\Private\Components\SceneCaptureComponent.cpp
+ *      (USceneCaptureComponent2D::CaptureScene) and LevelTick.cpp
+ *      (UWorld::SendAllEndOfFrameUpdates / FlushDeferredParameter-
+ *      CollectionInstanceUpdates).
+ *    => CONSTRAINT: per-view captures must use manual CaptureScene();
+ *       the deferred paths (bCaptureEveryFrame, bCaptureOnMovement) render
+ *       outside the swap and see main-view data. URetroSceneCapture2D
+ *       force-disables both.
  * ---------------------------------------------------------------------------
  */
 namespace RetroLightingChannel

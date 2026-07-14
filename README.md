@@ -37,6 +37,10 @@ Anything using a material rooted at `M_RetroWorld` is lit by the plugin. Three w
 
 Budget: 64 simultaneous lights. Distant lights fade out and free their slots; when it still overflows, nearest lights win and the last slots rank-fade.
 
+### Per-view lighting
+
+Lights and views have **View Channels** (8-bit mask, advanced property; default = Main View). Ordinary cameras render only Main View lights. A **Retro Scene Capture 2D** component (drop-in `USceneCaptureComponent2D` replacement) renders whichever channels its own mask selects — before each capture it swaps that view's light set into the data channel, renders, and restores main-view data, so the special lights exist *only* in the capture's output. Its **Max Capture FPS** caps the capture rate (0 = every frame); the render target holds the last image between captures, which reads as cheap camcorder hardware and skips the capture's render cost on the frames between.
+
 ### Skylight
 
 Place one **Retro Skylight** actor to provide uniform ambient light for the world. Its `Light Color × Intensity` overrides the project fallback and updates live in editor and at runtime. Disabling or removing it restores the fallback, which is fully black by default. If multiple enabled Retro Skylights exist, the first registered one wins and the subsystem logs a warning.

@@ -35,7 +35,7 @@ static TAutoConsoleVariable<int32> CVarRetroFullbright(
 bool URetroLightingSubsystem::bEditorViewportUnlit = false;
 #endif
 
-FLinearColor URetroLightingSubsystem::GetEffectiveGlobalAmbient()
+FLinearColor URetroLightingSubsystem::GetEffectiveGlobalAmbient(const TOptional<FLinearColor>& AmbientOverride)
 {
 	UWorld* World = GetWorld();
 	bool bFullbright = CVarRetroFullbright.GetValueOnGameThread() != 0;
@@ -46,6 +46,13 @@ FLinearColor URetroLightingSubsystem::GetEffectiveGlobalAmbient()
 	if (bFullbright)
 	{
 		return FLinearColor::White;
+	}
+
+	// Per-view override (a capture's sensor gain) beats the world's skylight
+	// but not the fullbright debug modes above.
+	if (AmbientOverride.IsSet())
+	{
+		return AmbientOverride.GetValue();
 	}
 
 	ARetroSkylight* ActiveSkylight = nullptr;
@@ -234,18 +241,44 @@ void URetroLightingSubsystem::Tick(float DeltaTime)
 	UploadLightData();
 }
 
-void URetroLightingSubsystem::UploadLightData()
+void URetroLightingSubsystem::RenderViewWithLighting(int32 ViewMask, const FVector& ViewOrigin,
+	TOptional<FLinearColor> AmbientOverride, TFunctionRef<void()> RenderView)
 {
-	// These counters are a snapshot of the most recently processed world.
-	// Clear upload-dependent values first so an unavailable MPC cannot leave
-	// stale data on screen.
-	SET_DWORD_STAT(STAT_RetroLightingRegisteredLights, RegisteredLights.Num());
-	SET_DWORD_STAT(STAT_RetroLightingEnabledLights, 0);
-	SET_DWORD_STAT(STAT_RetroLightingInRangeCandidates, 0);
-	SET_DWORD_STAT(STAT_RetroLightingDistanceCulledLights, 0);
-	SET_DWORD_STAT(STAT_RetroLightingBudgetDroppedLights, 0);
-	SET_DWORD_STAT(STAT_RetroLightingUploadedEntries, 0);
-	SET_DWORD_STAT(STAT_RetroLightingMaximumEntries, MAX_RETRO_LIGHTS);
+	if (!ensureMsgf(!bInPerViewRender, TEXT("RenderViewWithLighting must not be called reentrantly.")))
+	{
+		RenderView();
+		return;
+	}
+
+	// Swap in the view's data, render, swap main-view data straight back —
+	// synchronously, because by now this frame's normal upload has usually
+	// already happened and whatever is left in the collection instance is what
+	// the main view renders with at end of frame. RenderView is responsible
+	// for flushing the pending MPC update before rendering (CaptureScene does:
+	// hack surface #5); the restore rides the ordinary end-of-frame flush.
+	bInPerViewRender = true;
+	UploadLightData(ViewMask, ViewOrigin, AmbientOverride, /*bUpdateStats=*/false);
+	RenderView();
+	UploadLightData();
+	bInPerViewRender = false;
+}
+
+void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector> ViewOriginOverride,
+	TOptional<FLinearColor> AmbientOverride, bool bUpdateStats)
+{
+	// These counters are a snapshot of the most recently processed world's
+	// MAIN view (capture uploads skip them). Clear upload-dependent values
+	// first so an unavailable MPC cannot leave stale data on screen.
+	if (bUpdateStats)
+	{
+		SET_DWORD_STAT(STAT_RetroLightingRegisteredLights, RegisteredLights.Num());
+		SET_DWORD_STAT(STAT_RetroLightingEnabledLights, 0);
+		SET_DWORD_STAT(STAT_RetroLightingInRangeCandidates, 0);
+		SET_DWORD_STAT(STAT_RetroLightingDistanceCulledLights, 0);
+		SET_DWORD_STAT(STAT_RetroLightingBudgetDroppedLights, 0);
+		SET_DWORD_STAT(STAT_RetroLightingUploadedEntries, 0);
+		SET_DWORD_STAT(STAT_RetroLightingMaximumEntries, MAX_RETRO_LIGHTS);
+	}
 
 	UWorld* World = GetWorld();
 	if (!World || !LightDataCollection)
@@ -265,10 +298,18 @@ void URetroLightingSubsystem::UploadLightData()
 	const float FadeBand = FMath::Max(Settings->LightFadeBand, 1.f);
 
 	FVector ViewOrigin = FVector::ZeroVector;
-	const bool bHasView = World->ViewLocationsRenderedLastFrame.Num() > 0;
-	if (bHasView)
+	bool bHasView = false;
+	if (ViewOriginOverride.IsSet())
+	{
+		// A capture culls around its own location — it may be nowhere near
+		// the player's view.
+		ViewOrigin = ViewOriginOverride.GetValue();
+		bHasView = true;
+	}
+	else if (World->ViewLocationsRenderedLastFrame.Num() > 0)
 	{
 		ViewOrigin = World->ViewLocationsRenderedLastFrame[0];
+		bHasView = true;
 	}
 
 	struct FCandidate
@@ -295,7 +336,7 @@ void URetroLightingSubsystem::UploadLightData()
 				It.RemoveCurrent();
 				continue;
 			}
-			if (!Light->bEnabled)
+			if (!Light->bEnabled || (Light->ViewChannels & ViewMask) == 0)
 			{
 				continue;
 			}
@@ -323,10 +364,13 @@ void URetroLightingSubsystem::UploadLightData()
 			Candidates.Add(Candidate);
 		}
 	}
-	SET_DWORD_STAT(STAT_RetroLightingRegisteredLights, RegisteredLights.Num());
-	SET_DWORD_STAT(STAT_RetroLightingEnabledLights, NumEnabled);
-	SET_DWORD_STAT(STAT_RetroLightingInRangeCandidates, Candidates.Num());
-	SET_DWORD_STAT(STAT_RetroLightingDistanceCulledLights, NumDistanceCulled);
+	if (bUpdateStats)
+	{
+		SET_DWORD_STAT(STAT_RetroLightingRegisteredLights, RegisteredLights.Num());
+		SET_DWORD_STAT(STAT_RetroLightingEnabledLights, NumEnabled);
+		SET_DWORD_STAT(STAT_RetroLightingInRangeCandidates, Candidates.Num());
+		SET_DWORD_STAT(STAT_RetroLightingDistanceCulledLights, NumDistanceCulled);
+	}
 
 	// Never-cull lights win slots first; ordinary lights remain nearest-first.
 	{
@@ -407,8 +451,11 @@ void URetroLightingSubsystem::UploadLightData()
 		}
 	}
 
-	SET_DWORD_STAT(STAT_RetroLightingBudgetDroppedLights, NumSkipped);
-	SET_DWORD_STAT(STAT_RetroLightingUploadedEntries, NumLights);
+	if (bUpdateStats)
+	{
+		SET_DWORD_STAT(STAT_RetroLightingBudgetDroppedLights, NumSkipped);
+		SET_DWORD_STAT(STAT_RetroLightingUploadedEntries, NumLights);
+	}
 
 	if (NumSkipped > 0 && !bWarnedTooManyLights)
 	{
@@ -420,7 +467,7 @@ void URetroLightingSubsystem::UploadLightData()
 
 	// Meta last: rgb = effective ambient, a = entry count. Stale rows past the
 	// count are never read by the shader, so they don't need zeroing.
-	const FLinearColor GlobalAmbient = GetEffectiveGlobalAmbient();
+	const FLinearColor GlobalAmbient = GetEffectiveGlobalAmbient(AmbientOverride);
 	Instance->SetVectorParameterValue(RetroLightingChannel::GetMetaParamName(),
 		FLinearColor(GlobalAmbient.R, GlobalAmbient.G, GlobalAmbient.B, static_cast<float>(NumLights)));
 }

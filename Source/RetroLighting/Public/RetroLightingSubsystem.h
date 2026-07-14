@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "RetroLightingChannel.h"
+#include "RetroViewChannel.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "RetroLightingSubsystem.generated.h"
 
@@ -38,6 +39,21 @@ public:
 	void RegisterSkylight(ARetroSkylight* Skylight);
 	void UnregisterSkylight(ARetroSkylight* Skylight);
 
+	/**
+	 * Render a view that sees a different set of retro lights than the main
+	 * view: uploads light data for ViewMask (culled around ViewOrigin, with an
+	 * optional global-ambient override), invokes RenderView, then synchronously
+	 * restores main-view data so the frame's normal rendering is unaffected.
+	 *
+	 * RenderView must flush pending MPC updates before it renders anything —
+	 * USceneCaptureComponent2D::CaptureScene() does (hack surface #5 in
+	 * RetroLightingChannel.h). The engine's deferred capture path
+	 * (bCaptureEveryFrame) renders outside this scope and must not be used
+	 * with per-view lighting. Must not be called reentrantly.
+	 */
+	void RenderViewWithLighting(int32 ViewMask, const FVector& ViewOrigin,
+		TOptional<FLinearColor> AmbientOverride, TFunctionRef<void()> RenderView);
+
 #if WITH_EDITOR
 	/** Set by the editor module when the active level viewport is in Unlit
 	    view mode: editor worlds render fullbright (PIE/game unaffected). */
@@ -47,10 +63,19 @@ public:
 private:
 	/** Resolve (and layout-validate) the MPC_RetroLightData asset. */
 	void ResolveCollection();
-	/** Pack the enabled lights and write them into this world's collection instance. */
-	void UploadLightData();
-	/** Resolve fullbright, the world's Retro Skylight, or the project fallback. */
-	FLinearColor GetEffectiveGlobalAmbient();
+	/**
+	 * Pack the enabled lights matching ViewMask and write them into this
+	 * world's collection instance. Defaults describe the main view: culled
+	 * around the last rendered view location, skylight/fallback ambient,
+	 * stats updated. Captures pass their own mask/origin/ambient and leave
+	 * the stat counters describing the main view.
+	 */
+	void UploadLightData(int32 ViewMask = RetroViewChannels::MainView,
+		TOptional<FVector> ViewOriginOverride = {},
+		TOptional<FLinearColor> AmbientOverride = {},
+		bool bUpdateStats = true);
+	/** Resolve fullbright, the override, the world's Retro Skylight, or the project fallback. */
+	FLinearColor GetEffectiveGlobalAmbient(const TOptional<FLinearColor>& AmbientOverride);
 
 	TArray<TWeakObjectPtr<URetroLightComponent>> RegisteredLights;
 	TArray<TWeakObjectPtr<ARetroSkylight>> RegisteredSkylights;
@@ -60,6 +85,8 @@ private:
 	TObjectPtr<UMaterialParameterCollection> LightDataCollection;
 
 	double StyleClock = 0.0;
+	/** Reentrancy guard for RenderViewWithLighting. */
+	bool bInPerViewRender = false;
 	bool bWarnedTooManyLights = false;
 	bool bWarnedMissingCollection = false;
 	bool bWarnedMultipleSkylights = false;

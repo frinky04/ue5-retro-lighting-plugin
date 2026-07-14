@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Components/SceneComponent.h"
+#include "RetroViewChannel.h"
 #include "RetroLightComponent.generated.h"
 
 UENUM(BlueprintType)
@@ -108,6 +109,17 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Retro Light")
 	bool bEnabled = true;
+
+	/**
+	 * Which views render this light (see ERetroViewChannel). Default = Main View
+	 * only. Clear Main View and set another channel to make a light that only
+	 * URetroSceneCapture2D components with a matching channel can see — e.g. an
+	 * IR illuminator visible only through a night-vision capture. Capture-only
+	 * lights still consume light slots while a matching capture is rendering.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Retro Light", AdvancedDisplay,
+		meta = (Bitmask, BitmaskEnum = "/Script/RetroLighting.ERetroViewChannel"))
+	int32 ViewChannels = RetroViewChannels::MainView;
 
 	/**
 	 * WARNING: Keeps this light at full strength regardless of view distance and
