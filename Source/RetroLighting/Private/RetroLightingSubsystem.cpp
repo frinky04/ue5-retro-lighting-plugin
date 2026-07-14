@@ -3,11 +3,27 @@
 #include "RetroLighting.h"
 #include "RetroLightComponent.h"
 #include "RetroLightingSettings.h"
+#include "RetroSkylightActor.h"
 
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
+#include "Stats/Stats.h"
+
+DECLARE_STATS_GROUP(TEXT("Retro Lighting"), STATGROUP_RetroLighting, STATCAT_Advanced);
+DECLARE_DWORD_COUNTER_STAT(TEXT("Registered Lights"), STAT_RetroLightingRegisteredLights, STATGROUP_RetroLighting);
+DECLARE_DWORD_COUNTER_STAT(TEXT("Enabled Lights"), STAT_RetroLightingEnabledLights, STATGROUP_RetroLighting);
+DECLARE_DWORD_COUNTER_STAT(TEXT("In-Range Candidates"), STAT_RetroLightingInRangeCandidates, STATGROUP_RetroLighting);
+DECLARE_DWORD_COUNTER_STAT(TEXT("Distance-Culled Lights"), STAT_RetroLightingDistanceCulledLights, STATGROUP_RetroLighting);
+DECLARE_DWORD_COUNTER_STAT(TEXT("Budget-Dropped Lights"), STAT_RetroLightingBudgetDroppedLights, STATGROUP_RetroLighting);
+DECLARE_DWORD_COUNTER_STAT(TEXT("Uploaded Light Entries"), STAT_RetroLightingUploadedEntries, STATGROUP_RetroLighting);
+DECLARE_DWORD_COUNTER_STAT(TEXT("Maximum Light Entries"), STAT_RetroLightingMaximumEntries, STATGROUP_RetroLighting);
+
+DECLARE_CYCLE_STAT(TEXT("Subsystem Tick"), STAT_RetroLightingTick, STATGROUP_RetroLighting);
+DECLARE_CYCLE_STAT(TEXT("Gather and Cull"), STAT_RetroLightingGatherAndCull, STATGROUP_RetroLighting);
+DECLARE_CYCLE_STAT(TEXT("Sort Candidates"), STAT_RetroLightingSortCandidates, STATGROUP_RetroLighting);
+DECLARE_CYCLE_STAT(TEXT("Pack and Upload MPC"), STAT_RetroLightingPackAndUpload, STATGROUP_RetroLighting);
 
 static TAutoConsoleVariable<int32> CVarRetroFullbright(
 	TEXT("RetroLighting.Fullbright"),
@@ -19,18 +35,52 @@ static TAutoConsoleVariable<int32> CVarRetroFullbright(
 bool URetroLightingSubsystem::bEditorViewportUnlit = false;
 #endif
 
-namespace RetroLighting
+FLinearColor URetroLightingSubsystem::GetEffectiveGlobalAmbient()
 {
-	static FLinearColor GetEffectiveGlobalAmbient(const UWorld* World)
-	{
-		bool bFullbright = CVarRetroFullbright.GetValueOnGameThread() != 0;
+	UWorld* World = GetWorld();
+	bool bFullbright = CVarRetroFullbright.GetValueOnGameThread() != 0;
 #if WITH_EDITOR
-		// Unlit view mode fullbrights editor worlds only.
-		bFullbright |= URetroLightingSubsystem::bEditorViewportUnlit &&
-			World && World->WorldType == EWorldType::Editor;
+	// Unlit view mode fullbrights editor worlds only.
+	bFullbright |= bEditorViewportUnlit && World && World->WorldType == EWorldType::Editor;
 #endif
-		return bFullbright ? FLinearColor::White : GetDefault<URetroLightingSettings>()->GlobalAmbient;
+	if (bFullbright)
+	{
+		return FLinearColor::White;
 	}
+
+	ARetroSkylight* ActiveSkylight = nullptr;
+	int32 NumEnabledSkylights = 0;
+	for (auto It = RegisteredSkylights.CreateIterator(); It; ++It)
+	{
+		ARetroSkylight* Skylight = It->Get();
+		if (!IsValid(Skylight) || Skylight->IsActorBeingDestroyed() || Skylight->GetWorld() != World)
+		{
+			It.RemoveCurrent();
+			continue;
+		}
+		if (!Skylight->bEnabled)
+		{
+			continue;
+		}
+
+		++NumEnabledSkylights;
+		if (!ActiveSkylight)
+		{
+			ActiveSkylight = Skylight;
+		}
+	}
+
+	if (NumEnabledSkylights > 1 && !bWarnedMultipleSkylights)
+	{
+		bWarnedMultipleSkylights = true;
+		UE_LOG(LogRetroLighting, Warning,
+			TEXT("World '%s' has multiple enabled Retro Skylights; '%s' is providing ambient light."),
+			*GetNameSafe(World), *GetNameSafe(ActiveSkylight));
+	}
+
+	return ActiveSkylight
+		? ActiveSkylight->GetAmbientLight()
+		: GetDefault<URetroLightingSettings>()->GlobalAmbient;
 }
 
 void URetroLightingSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -42,6 +92,7 @@ void URetroLightingSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 void URetroLightingSubsystem::Deinitialize()
 {
 	RegisteredLights.Empty();
+	RegisteredSkylights.Empty();
 	LightDataCollection = nullptr;
 	Super::Deinitialize();
 }
@@ -84,12 +135,17 @@ void URetroLightingSubsystem::RefreshEditorLights()
 	}
 
 	RegisteredLights.Reset();
+	RegisteredSkylights.Reset();
 	for (TActorIterator<AActor> It(World); It; ++It)
 	{
 		AActor* Actor = *It;
 		if (!IsValid(Actor) || Actor->IsActorBeingDestroyed())
 		{
 			continue;
+		}
+		if (ARetroSkylight* Skylight = Cast<ARetroSkylight>(Actor))
+		{
+			RegisteredSkylights.Add(Skylight);
 		}
 
 		TInlineComponentArray<URetroLightComponent*> LightComps(Actor);
@@ -130,8 +186,22 @@ void URetroLightingSubsystem::UnregisterLight(URetroLightComponent* Light)
 	RegisteredLights.Remove(Light);
 }
 
+void URetroLightingSubsystem::RegisterSkylight(ARetroSkylight* Skylight)
+{
+	if (Skylight)
+	{
+		RegisteredSkylights.AddUnique(Skylight);
+	}
+}
+
+void URetroLightingSubsystem::UnregisterSkylight(ARetroSkylight* Skylight)
+{
+	RegisteredSkylights.Remove(Skylight);
+}
+
 void URetroLightingSubsystem::Tick(float DeltaTime)
 {
+	SCOPE_CYCLE_COUNTER(STAT_RetroLightingTick);
 	Super::Tick(DeltaTime);
 
 	UWorld* World = GetWorld();
@@ -166,6 +236,17 @@ void URetroLightingSubsystem::Tick(float DeltaTime)
 
 void URetroLightingSubsystem::UploadLightData()
 {
+	// These counters are a snapshot of the most recently processed world.
+	// Clear upload-dependent values first so an unavailable MPC cannot leave
+	// stale data on screen.
+	SET_DWORD_STAT(STAT_RetroLightingRegisteredLights, RegisteredLights.Num());
+	SET_DWORD_STAT(STAT_RetroLightingEnabledLights, 0);
+	SET_DWORD_STAT(STAT_RetroLightingInRangeCandidates, 0);
+	SET_DWORD_STAT(STAT_RetroLightingDistanceCulledLights, 0);
+	SET_DWORD_STAT(STAT_RetroLightingBudgetDroppedLights, 0);
+	SET_DWORD_STAT(STAT_RetroLightingUploadedEntries, 0);
+	SET_DWORD_STAT(STAT_RetroLightingMaximumEntries, MAX_RETRO_LIGHTS);
+
 	UWorld* World = GetWorld();
 	if (!World || !LightDataCollection)
 	{
@@ -195,47 +276,66 @@ void URetroLightingSubsystem::UploadLightData()
 		URetroLightComponent* Light = nullptr;
 		float Fade = 1.f;
 		float EdgeDistance = 0.f; // view distance minus outermost radius
+		bool bNeverCull = false;
 	};
 	TArray<FCandidate> Candidates;
 	Candidates.Reserve(RegisteredLights.Num());
+	int32 NumEnabled = 0;
+	int32 NumDistanceCulled = 0;
 
-	for (auto It = RegisteredLights.CreateIterator(); It; ++It)
 	{
-		URetroLightComponent* Light = It->Get();
-		AActor* Owner = Light ? Light->GetOwner() : nullptr;
-		if (!IsValid(Light) || !Light->IsRegistered() || Light->GetWorld() != World ||
-			!IsValid(Owner) || Owner->IsActorBeingDestroyed())
+		SCOPE_CYCLE_COUNTER(STAT_RetroLightingGatherAndCull);
+		for (auto It = RegisteredLights.CreateIterator(); It; ++It)
 		{
-			It.RemoveCurrent();
-			continue;
-		}
-		if (!Light->bEnabled)
-		{
-			continue;
-		}
-		FCandidate Candidate;
-		Candidate.Light = Light;
-		if (bHasView)
-		{
-			const float MaxRadius = Light->Radius *
-				(Light->bAmbientLight ? FMath::Max(Light->AmbientRadiusScale, 1.f) : 1.f);
-			Candidate.EdgeDistance = static_cast<float>(
-				FVector::Dist(ViewOrigin, Light->GetComponentLocation())) - MaxRadius;
-			if (CullDistance > 0.f)
+			URetroLightComponent* Light = It->Get();
+			AActor* Owner = Light ? Light->GetOwner() : nullptr;
+			if (!IsValid(Light) || !Light->IsRegistered() || Light->GetWorld() != World ||
+				!IsValid(Owner) || Owner->IsActorBeingDestroyed())
 			{
-				Candidate.Fade = 1.f - FMath::Clamp(
-					(Candidate.EdgeDistance - (CullDistance - FadeBand)) / FadeBand, 0.f, 1.f);
-				if (Candidate.Fade <= 0.f)
+				It.RemoveCurrent();
+				continue;
+			}
+			if (!Light->bEnabled)
+			{
+				continue;
+			}
+			++NumEnabled;
+			FCandidate Candidate;
+			Candidate.Light = Light;
+			Candidate.bNeverCull = Light->bNeverCull;
+			if (bHasView)
+			{
+				const float MaxRadius = Light->Radius *
+					(Light->bAmbientLight ? FMath::Max(Light->AmbientRadiusScale, 1.f) : 1.f);
+				Candidate.EdgeDistance = static_cast<float>(
+					FVector::Dist(ViewOrigin, Light->GetComponentLocation())) - MaxRadius;
+				if (CullDistance > 0.f && !Candidate.bNeverCull)
 				{
-					continue; // Out of range — expected, not a budget warning.
+					Candidate.Fade = 1.f - FMath::Clamp(
+						(Candidate.EdgeDistance - (CullDistance - FadeBand)) / FadeBand, 0.f, 1.f);
+					if (Candidate.Fade <= 0.f)
+					{
+						++NumDistanceCulled;
+						continue; // Out of range — expected, not a budget warning.
+					}
 				}
 			}
+			Candidates.Add(Candidate);
 		}
-		Candidates.Add(Candidate);
 	}
+	SET_DWORD_STAT(STAT_RetroLightingRegisteredLights, RegisteredLights.Num());
+	SET_DWORD_STAT(STAT_RetroLightingEnabledLights, NumEnabled);
+	SET_DWORD_STAT(STAT_RetroLightingInRangeCandidates, Candidates.Num());
+	SET_DWORD_STAT(STAT_RetroLightingDistanceCulledLights, NumDistanceCulled);
 
-	// Nearest lights win the slots.
-	Candidates.Sort([](const FCandidate& A, const FCandidate& B) { return A.EdgeDistance < B.EdgeDistance; });
+	// Never-cull lights win slots first; ordinary lights remain nearest-first.
+	{
+		SCOPE_CYCLE_COUNTER(STAT_RetroLightingSortCandidates);
+		Candidates.Sort([](const FCandidate& A, const FCandidate& B)
+		{
+			return A.bNeverCull != B.bNeverCull ? A.bNeverCull : A.EdgeDistance < B.EdgeDistance;
+		});
+	}
 
 	// Setting a parameter is a no-op when the value is unchanged, and changed
 	// values batch into ONE deferred uniform buffer update per frame — so the
@@ -253,6 +353,7 @@ void URetroLightingSubsystem::UploadLightData()
 	// they lose the slot race. Only meaningful when candidates are sorted.
 	const int32 RankFadeBand = 8;
 
+	SCOPE_CYCLE_COUNTER(STAT_RetroLightingPackAndUpload);
 	for (const FCandidate& Candidate : Candidates)
 	{
 		URetroLightComponent* Light = Candidate.Light;
@@ -265,7 +366,7 @@ void URetroLightingSubsystem::UploadLightData()
 			continue; // A smaller light later in the list may still fit.
 		}
 
-		const float RankFade = bHasView
+		const float RankFade = bHasView && !Candidate.bNeverCull
 			? FMath::Clamp(static_cast<float>(MAX_RETRO_LIGHTS - NumLights) / RankFadeBand, 0.f, 1.f)
 			: 1.f;
 
@@ -306,6 +407,9 @@ void URetroLightingSubsystem::UploadLightData()
 		}
 	}
 
+	SET_DWORD_STAT(STAT_RetroLightingBudgetDroppedLights, NumSkipped);
+	SET_DWORD_STAT(STAT_RetroLightingUploadedEntries, NumLights);
+
 	if (NumSkipped > 0 && !bWarnedTooManyLights)
 	{
 		bWarnedTooManyLights = true;
@@ -316,7 +420,7 @@ void URetroLightingSubsystem::UploadLightData()
 
 	// Meta last: rgb = effective ambient, a = entry count. Stale rows past the
 	// count are never read by the shader, so they don't need zeroing.
-	const FLinearColor GlobalAmbient = RetroLighting::GetEffectiveGlobalAmbient(World);
+	const FLinearColor GlobalAmbient = GetEffectiveGlobalAmbient();
 	Instance->SetVectorParameterValue(RetroLightingChannel::GetMetaParamName(),
 		FLinearColor(GlobalAmbient.R, GlobalAmbient.G, GlobalAmbient.B, static_cast<float>(NumLights)));
 }

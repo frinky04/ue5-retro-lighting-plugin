@@ -12,7 +12,7 @@ Two modules: `RetroLighting` (runtime) and `RetroLightingEditor` (material tools
 
 1. Enable the plugin. If the material assets are missing or broken, run **Tools → Retro Lighting → Create/Repair Retro Material Assets** (they're generated from code).
 2. Give your meshes retro materials (see below).
-3. Place **Retro Light** actors (or add a `RetroLightComponent` to any actor). That's it — the world subsystem picks everything up automatically, in-editor and at runtime.
+3. Place **Retro Light** actors (or add a `RetroLightComponent` to any actor). Add a **Retro Skylight** when the world needs ambient light. The world subsystem picks everything up automatically, in-editor and at runtime.
 
 ## Materials
 
@@ -33,12 +33,23 @@ Anything using a material rooted at `M_RetroWorld` is lit by the plugin. Three w
 - **Light Style** — Quake-style animation string (`a`..`z` = brightness 0..~2, one char per 0.1s, looping). E.g. flicker, pulse.
 - **Anti-Light (Negative)** — darkens proportionally with the same falloff; use to kill leaks or carve dark corners.
 - **Ambient Light** — adds a bigger, dimmer companion light for a two-band look (uses a second light slot).
+- **Never Cull or Fade** *(advanced)* — keeps the light at full strength regardless of view distance and prioritizes it when the budget fills. Use extremely sparingly: it can displace visible lights, and the hard 64-entry limit still applies.
 
 Budget: 64 simultaneous lights. Distant lights fade out and free their slots; when it still overflows, nearest lights win and the last slots rank-fade.
 
+### Skylight
+
+Place one **Retro Skylight** actor to provide uniform ambient light for the world. Its `Light Color × Intensity` overrides the project fallback and updates live in editor and at runtime. Disabling or removing it restores the fallback, which is fully black by default. If multiple enabled Retro Skylights exist, the first registered one wins and the subsystem logs a warning.
+
+## Runtime diagnostics
+
+Run `stat RetroLighting` in the console to display the subsystem's CPU timings and its live light-budget snapshot. The counters show registered and enabled lights, in-range candidates, lights removed by distance culling, lights dropped because the 64-entry budget is full, and the number of entries uploaded to the material parameter collection. Ambient companions consume and appear as a second uploaded entry.
+
+In editor sessions with more than one supported world, counters describe the world processed most recently; timings use Unreal's normal stat aggregation.
+
 ## Settings
 
-**Project Settings → Plugins → Retro Lighting**: `GlobalAmbient` (flat ambient added everywhere, live-tunable), `LightCullDistance` / `LightFadeBand` (distance culling).
+**Project Settings → Plugins → Retro Lighting**: `GlobalAmbient` (black by default; fallback used only when no enabled Retro Skylight exists), `LightCullDistance` / `LightFadeBand` (distance culling).
 
 ## Editor niceties
 

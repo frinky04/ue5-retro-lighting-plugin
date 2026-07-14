@@ -29,7 +29,7 @@ public:
 	UPROPERTY(EditAnywhere, Config, Category = "Dynamic Lights", meta = (ClampMin = "1.0"))
 	float LightFadeBand = 1500.f;
 
-	/** Global ambient added everywhere at runtime (live-tunable). */
+	/** Fallback ambient used when the world has no enabled Retro Skylight. */
 	UPROPERTY(EditAnywhere, Config, Category = "Lighting")
-	FLinearColor GlobalAmbient = FLinearColor(0.03f, 0.03f, 0.035f);
+	FLinearColor GlobalAmbient = FLinearColor::Black;
 };

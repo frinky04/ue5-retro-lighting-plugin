@@ -6,6 +6,7 @@
 #include "RetroLightingSubsystem.generated.h"
 
 class URetroLightComponent;
+class ARetroSkylight;
 class UMaterialParameterCollection;
 
 /**
@@ -34,6 +35,8 @@ public:
 
 	void RegisterLight(URetroLightComponent* Light);
 	void UnregisterLight(URetroLightComponent* Light);
+	void RegisterSkylight(ARetroSkylight* Skylight);
+	void UnregisterSkylight(ARetroSkylight* Skylight);
 
 #if WITH_EDITOR
 	/** Set by the editor module when the active level viewport is in Unlit
@@ -46,8 +49,11 @@ private:
 	void ResolveCollection();
 	/** Pack the enabled lights and write them into this world's collection instance. */
 	void UploadLightData();
+	/** Resolve fullbright, the world's Retro Skylight, or the project fallback. */
+	FLinearColor GetEffectiveGlobalAmbient();
 
 	TArray<TWeakObjectPtr<URetroLightComponent>> RegisteredLights;
+	TArray<TWeakObjectPtr<ARetroSkylight>> RegisteredSkylights;
 
 	/** The shared data-channel asset; each world writes to its own instance. */
 	UPROPERTY(Transient)
@@ -56,6 +62,7 @@ private:
 	double StyleClock = 0.0;
 	bool bWarnedTooManyLights = false;
 	bool bWarnedMissingCollection = false;
+	bool bWarnedMultipleSkylights = false;
 	/** Editor worlds re-scan lights on this cadence (safety net for editor
 	    operations that miss OnRegister/OnUnregister); starts due immediately. */
 	float EditorRescanCountdown = 0.f;

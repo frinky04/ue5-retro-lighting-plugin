@@ -110,6 +110,16 @@ public:
 	bool bEnabled = true;
 
 	/**
+	 * WARNING: Keeps this light at full strength regardless of view distance and
+	 * gives it priority over ordinary lights when the dynamic light budget fills.
+	 * Use extremely sparingly: it always consumes one slot (two with Ambient
+	 * Light) and can displace visible lights. The hard 64-entry limit still applies.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Retro Light", AdvancedDisplay,
+		meta = (DisplayName = "Never Cull or Fade"))
+	bool bNeverCull = false;
+
+	/**
 	 * Anti-light: darkens PROPORTIONALLY with the same falloff — Intensity is
 	 * the fraction of light removed at the center (1 = black, 0.3 = dim by
 	 * 30%), so it scales with the local light level instead of clipping to a

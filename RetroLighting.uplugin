@@ -3,7 +3,7 @@
 	"Version": 1,
 	"VersionName": "1.0",
 	"FriendlyName": "RetroLighting",
-	"Description": "Stylized retro lighting that bypasses UE's renderer: fully dynamic, shadowless, full-wrap (no N·L) distance-falloff lights computed per pixel in Unlit materials. Spotlights, anti-lights, Quake-style light animation, and a global ambient. No Lumen, no shadow maps, no baking.",
+	"Description": "Stylized retro lighting that bypasses UE's renderer",
 	"Category": "Rendering",
 	"CreatedBy": "Frinky",
 	"CreatedByURL": "https://frinky.org/",
