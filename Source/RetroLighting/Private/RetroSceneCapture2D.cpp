@@ -10,6 +10,7 @@ URetroSceneCapture2D::URetroSceneCapture2D()
 	ViewChannels = RetroViewChannels::MainView | static_cast<int32>(ERetroViewChannel::Channel1);
 	bCaptureEveryFrame = false;
 	bCaptureOnMovement = false;
+	CaptureSource = ESceneCaptureSource::SCS_FinalColorHDR;
 }
 
 void URetroSceneCapture2D::EnforceManualCapture()
@@ -39,6 +40,18 @@ void URetroSceneCapture2D::CaptureRetroScene()
 		// Unsupported world (preview/thumbnail): plain capture, collection defaults.
 		CaptureScene();
 		return;
+	}
+
+	const bool bFinalColorSource =
+		CaptureSource == ESceneCaptureSource::SCS_FinalColorLDR ||
+		CaptureSource == ESceneCaptureSource::SCS_FinalColorHDR ||
+		CaptureSource == ESceneCaptureSource::SCS_FinalToneCurveHDR;
+	if (!bFinalColorSource && Subsystem->HasActiveEnvironment() && !bWarnedNonFinalCaptureSource)
+	{
+		bWarnedNonFinalCaptureSource = true;
+		UE_LOG(LogRetroLighting, Warning,
+			TEXT("%s: Retro Environment sky/fog requires a Final Color capture source. Retro lighting still applies, but this source is copied before the environment pass."),
+			*GetPathName());
 	}
 
 	TOptional<FLinearColor> Ambient;

@@ -79,6 +79,7 @@ private:
 	void EnforceManualCapture();
 
 	bool bWarnedAutoCapture = false;
+	bool bWarnedNonFinalCaptureSource = false;
 
 	/** Time accrued toward the next throttled capture (MaxCaptureFPS > 0). */
 	float TimeSinceLastCapture = 0.f;

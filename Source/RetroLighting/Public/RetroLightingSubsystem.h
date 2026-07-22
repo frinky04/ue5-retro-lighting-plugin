@@ -8,6 +8,8 @@
 
 class URetroLightComponent;
 class ARetroSkylight;
+class ARetroEnvironment;
+class FRetroEnvironmentViewExtension;
 class UMaterialParameterCollection;
 
 /**
@@ -38,6 +40,9 @@ public:
 	void UnregisterLight(URetroLightComponent* Light);
 	void RegisterSkylight(ARetroSkylight* Skylight);
 	void UnregisterSkylight(ARetroSkylight* Skylight);
+	void RegisterEnvironment(ARetroEnvironment* Environment);
+	void UnregisterEnvironment(ARetroEnvironment* Environment);
+	bool HasActiveEnvironment();
 
 	/**
 	 * Render a view that sees a different set of retro lights than the main
@@ -79,6 +84,8 @@ private:
 
 	TArray<TWeakObjectPtr<URetroLightComponent>> RegisteredLights;
 	TArray<TWeakObjectPtr<ARetroSkylight>> RegisteredSkylights;
+	TArray<TWeakObjectPtr<ARetroEnvironment>> RegisteredEnvironments;
+	TSharedPtr<FRetroEnvironmentViewExtension, ESPMode::ThreadSafe> EnvironmentViewExtension;
 
 	/** The shared data-channel asset; each world writes to its own instance. */
 	UPROPERTY(Transient)
@@ -90,6 +97,7 @@ private:
 	bool bWarnedTooManyLights = false;
 	bool bWarnedMissingCollection = false;
 	bool bWarnedMultipleSkylights = false;
+	bool bWarnedMultipleEnvironments = false;
 	/** Editor worlds re-scan lights on this cadence (safety net for editor
 	    operations that miss OnRegister/OnUnregister); starts due immediately. */
 	float EditorRescanCountdown = 0.f;
@@ -100,5 +108,8 @@ private:
 	    stale; also re-traces spotlight washes under moved geometry. */
 	void RefreshEditorLights();
 #endif
+
+	void UpdateEnvironment();
+	ARetroEnvironment* GetActiveEnvironment();
 
 };

@@ -1,0 +1,145 @@
+// Retro Lighting - one-pass sky and analytic distance/height fog.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/SceneTexturesCommon.ush"
+
+Texture2D SceneColorTexture;
+SamplerState SceneColorSampler;
+TextureCube SkyCubemap;
+Texture2D SkyPanorama;
+SamplerState SkyPointSampler;
+SamplerState SkyBilinearSampler;
+
+float4x4 WorldToSky;
+float4 ZenithColor;
+float4 HorizonColor;
+float4 SkyTint;
+float4 FogColor;
+float4 SkyParameters;     // x intensity, y gradient exponent, z sky fog amount, w horizon falloff
+float4 FogParameters;     // x start, y end, z density, w max opacity
+float4 HeightParameters;  // x base Z, y falloff per 1000 cm
+uint SkyMode;
+uint FogMode;
+uint SkyFilter;
+uint SkyEnabled;
+uint FogEnabled;
+uint HeightFogEnabled;
+
+static const uint RETRO_SKY_PROCEDURAL = 0;
+static const uint RETRO_SKY_CUBEMAP = 1;
+static const uint RETRO_SKY_EQUIRECTANGULAR = 2;
+static const uint RETRO_SKY_FILTER_NEAREST = 1;
+static const uint RETRO_FOG_LINEAR = 0;
+static const uint RETRO_FOG_EXPONENTIAL = 1;
+static const uint RETRO_FOG_EXPONENTIAL_SQUARED = 2;
+
+float3 RetroSampleSky(float3 WorldDirection)
+{
+	float3 SkyDirection = normalize(mul(float4(WorldDirection, 0.0), WorldToSky).xyz);
+	float3 Result;
+	if (SkyMode == RETRO_SKY_CUBEMAP)
+	{
+		Result = SkyFilter == RETRO_SKY_FILTER_NEAREST
+			? SkyCubemap.SampleLevel(SkyPointSampler, SkyDirection, 0).rgb
+			: SkyCubemap.Sample(SkyBilinearSampler, SkyDirection).rgb;
+	}
+	else if (SkyMode == RETRO_SKY_EQUIRECTANGULAR)
+	{
+		float2 PanoramaUV;
+		PanoramaUV.x = frac(atan2(SkyDirection.y, SkyDirection.x) / (2.0 * PI) + 0.5);
+		PanoramaUV.y = acos(clamp(SkyDirection.z, -1.0, 1.0)) / PI;
+		Result = SkyFilter == RETRO_SKY_FILTER_NEAREST
+			? SkyPanorama.SampleLevel(SkyPointSampler, PanoramaUV, 0).rgb
+			: SkyPanorama.Sample(SkyBilinearSampler, PanoramaUV).rgb;
+	}
+	else
+	{
+		float Gradient = pow(saturate(SkyDirection.z), max(SkyParameters.y, 0.01));
+		Result = lerp(HorizonColor.rgb, ZenithColor.rgb, Gradient);
+	}
+	return Result * SkyTint.rgb * SkyParameters.x * View.PreExposure;
+}
+
+float RetroHeightIntegratedLength(float Length, float StartHeight, float DirectionZ)
+{
+	float K = max(HeightParameters.y, 0.0) / 1000.0;
+	if (HeightFogEnabled == 0 || K <= 1.e-8)
+	{
+		return Length;
+	}
+
+	float StartExponent = clamp(-K * (StartHeight - HeightParameters.x), -80.0, 80.0);
+	float StartDensity = exp(StartExponent);
+	float Delta = K * DirectionZ * Length;
+	float AverageScale = abs(Delta) < 1.e-4
+		? 1.0
+		: (1.0 - exp(-clamp(Delta, -80.0, 80.0))) / Delta;
+	return min(Length * StartDensity * AverageScale, 1.e12);
+}
+
+float RetroFogFactor(float EffectiveLength)
+{
+	float Fog;
+	if (FogMode == RETRO_FOG_LINEAR)
+	{
+		Fog = saturate(EffectiveLength / max(FogParameters.y - FogParameters.x, 1.0));
+	}
+	else
+	{
+		float X = max(FogParameters.z, 0.0) * EffectiveLength / 10000.0;
+		Fog = FogMode == RETRO_FOG_EXPONENTIAL_SQUARED
+			? 1.0 - exp(-(X * X))
+			: 1.0 - exp(-X);
+	}
+	return saturate(Fog * FogParameters.w);
+}
+
+void RetroEnvironmentPS(
+	in noperspective float4 UVAndScreenPos : TEXCOORD0,
+	in float4 SvPosition : SV_POSITION,
+	out float4 OutColor : SV_Target0)
+{
+	float2 BufferUV = UVAndScreenPos.xy;
+	float4 SceneColor = SceneColorTexture.SampleLevel(SceneColorSampler, BufferUV, 0);
+	float DeviceZ = SceneTexturesStruct.SceneDepthTexture.SampleLevel(
+		SceneTexturesStruct_SceneDepthTextureSampler, BufferUV, 0).r;
+	bool IsBackground = DeviceZ <= 1.e-7;
+
+	float3 WorldDirection = normalize(ScreenVectorFromScreenRect(float4(UVAndScreenPos.zw, 1.0, 0.0)));
+	if (IsBackground)
+	{
+		float3 Background = SceneColor.rgb;
+		if (SkyEnabled != 0)
+		{
+			Background = RetroSampleSky(WorldDirection);
+			if (FogEnabled != 0)
+			{
+				float Horizon = pow(saturate(1.0 - abs(WorldDirection.z)), max(SkyParameters.w, 0.01));
+				Background = lerp(Background, FogColor.rgb * View.PreExposure, saturate(SkyParameters.z * Horizon));
+			}
+		}
+		OutColor = float4(Background, SceneColor.a);
+		return;
+	}
+
+	if (FogEnabled != 0)
+	{
+		float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+		float3 SurfaceTranslatedWorld = mul(
+			float4(GetScreenPositionForProjectionType(UVAndScreenPos.zw, SceneDepth), SceneDepth, 1.0),
+			PrimaryView.ScreenToTranslatedWorld).xyz;
+		float3 CameraTranslatedWorld = GetTranslatedWorldCameraPosFromView(PrimaryView, SvPosition.xy);
+		float3 CameraToSurface = SurfaceTranslatedWorld - CameraTranslatedWorld;
+		float SceneDistance = IsOrthoProjection() ? abs(dot(CameraToSurface, View.ViewForward)) : length(CameraToSurface);
+		float3 RayDirection = IsOrthoProjection() ? normalize(View.ViewForward) : CameraToSurface / max(SceneDistance, 1.e-4);
+		float SegmentLength = max(SceneDistance - FogParameters.x, 0.0);
+		float CameraWorldHeight = DFHackToFloat(
+			DFFastSubtract(CameraTranslatedWorld, PrimaryView.PreViewTranslation)).z;
+		float StartHeight = CameraWorldHeight + RayDirection.z * FogParameters.x;
+		float EffectiveLength = RetroHeightIntegratedLength(SegmentLength, StartHeight, RayDirection.z);
+		float Fog = RetroFogFactor(EffectiveLength);
+		SceneColor.rgb = lerp(SceneColor.rgb, FogColor.rgb * View.PreExposure, Fog);
+	}
+
+	OutColor = SceneColor;
+}

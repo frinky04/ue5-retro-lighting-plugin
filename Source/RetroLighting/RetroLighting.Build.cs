@@ -19,6 +19,8 @@ public class RetroLighting : ModuleRules
 			new string[]
 			{
 				"RenderCore",
+				"Renderer",
+				"RHI",
 				"Projects",
 				"DeveloperSettings",
 			}

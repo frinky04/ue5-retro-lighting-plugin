@@ -1,6 +1,9 @@
 #include "RetroLightingSubsystem.h"
 
 #include "RetroLighting.h"
+#include "RetroEnvironmentActor.h"
+#include "RetroEnvironmentShader.h"
+#include "RetroEnvironmentViewExtension.h"
 #include "RetroLightComponent.h"
 #include "RetroLightingSettings.h"
 #include "RetroSkylightActor.h"
@@ -9,6 +12,7 @@
 #include "EngineUtils.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
+#include "SceneViewExtension.h"
 #include "Stats/Stats.h"
 
 DECLARE_STATS_GROUP(TEXT("Retro Lighting"), STATGROUP_RetroLighting, STATCAT_Advanced);
@@ -94,12 +98,19 @@ void URetroLightingSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
 	ResolveCollection();
+	EnvironmentViewExtension = FSceneViewExtensions::NewExtension<FRetroEnvironmentViewExtension>(GetWorld());
 }
 
 void URetroLightingSubsystem::Deinitialize()
 {
+	if (EnvironmentViewExtension)
+	{
+		EnvironmentViewExtension->UpdateSettings_GameThread(FRetroEnvironmentRenderSettings());
+		EnvironmentViewExtension.Reset();
+	}
 	RegisteredLights.Empty();
 	RegisteredSkylights.Empty();
+	RegisteredEnvironments.Empty();
 	LightDataCollection = nullptr;
 	Super::Deinitialize();
 }
@@ -143,6 +154,7 @@ void URetroLightingSubsystem::RefreshEditorLights()
 
 	RegisteredLights.Reset();
 	RegisteredSkylights.Reset();
+	RegisteredEnvironments.Reset();
 	for (TActorIterator<AActor> It(World); It; ++It)
 	{
 		AActor* Actor = *It;
@@ -153,6 +165,10 @@ void URetroLightingSubsystem::RefreshEditorLights()
 		if (ARetroSkylight* Skylight = Cast<ARetroSkylight>(Actor))
 		{
 			RegisteredSkylights.Add(Skylight);
+		}
+		if (ARetroEnvironment* Environment = Cast<ARetroEnvironment>(Actor))
+		{
+			RegisteredEnvironments.Add(Environment);
 		}
 
 		TInlineComponentArray<URetroLightComponent*> LightComps(Actor);
@@ -206,6 +222,70 @@ void URetroLightingSubsystem::UnregisterSkylight(ARetroSkylight* Skylight)
 	RegisteredSkylights.Remove(Skylight);
 }
 
+void URetroLightingSubsystem::RegisterEnvironment(ARetroEnvironment* Environment)
+{
+	if (Environment)
+	{
+		RegisteredEnvironments.AddUnique(Environment);
+		UpdateEnvironment();
+	}
+}
+
+void URetroLightingSubsystem::UnregisterEnvironment(ARetroEnvironment* Environment)
+{
+	RegisteredEnvironments.Remove(Environment);
+	UpdateEnvironment();
+}
+
+ARetroEnvironment* URetroLightingSubsystem::GetActiveEnvironment()
+{
+	UWorld* World = GetWorld();
+	ARetroEnvironment* ActiveEnvironment = nullptr;
+	int32 NumEnabled = 0;
+	for (auto It = RegisteredEnvironments.CreateIterator(); It; ++It)
+	{
+		ARetroEnvironment* Environment = It->Get();
+		if (!IsValid(Environment) || Environment->IsActorBeingDestroyed() || Environment->GetWorld() != World)
+		{
+			It.RemoveCurrent();
+			continue;
+		}
+		if (!Environment->bEnabled || (!Environment->bSkyEnabled && !Environment->bFogEnabled))
+		{
+			continue;
+		}
+
+		++NumEnabled;
+		if (!ActiveEnvironment)
+		{
+			ActiveEnvironment = Environment;
+		}
+	}
+
+	if (NumEnabled > 1 && !bWarnedMultipleEnvironments)
+	{
+		bWarnedMultipleEnvironments = true;
+		UE_LOG(LogRetroLighting, Warning,
+			TEXT("World '%s' has multiple enabled Retro Environments; '%s' is providing sky and fog."),
+			*GetNameSafe(World), *GetNameSafe(ActiveEnvironment));
+	}
+	return ActiveEnvironment;
+}
+
+bool URetroLightingSubsystem::HasActiveEnvironment()
+{
+	return GetActiveEnvironment() != nullptr;
+}
+
+void URetroLightingSubsystem::UpdateEnvironment()
+{
+	if (EnvironmentViewExtension)
+	{
+		EnvironmentViewExtension->UpdateSettings_GameThread(
+			MakeRetroEnvironmentRenderSettings(GetActiveEnvironment()));
+	}
+}
+
 void URetroLightingSubsystem::Tick(float DeltaTime)
 {
 	SCOPE_CYCLE_COUNTER(STAT_RetroLightingTick);
@@ -218,6 +298,7 @@ void URetroLightingSubsystem::Tick(float DeltaTime)
 	}
 
 	StyleClock += DeltaTime;
+	UpdateEnvironment();
 
 	// Editor worlds have no BeginPlay; re-scan periodically so lights edited
 	// while editing update without a PIE round-trip.

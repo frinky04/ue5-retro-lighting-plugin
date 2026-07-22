@@ -12,7 +12,7 @@ Two modules: `RetroLighting` (runtime) and `RetroLightingEditor` (material tools
 
 1. Enable the plugin. If the material assets are missing or broken, run **Tools → Retro Lighting → Create/Repair Retro Material Assets** (they're generated from code).
 2. Give your meshes retro materials (see below).
-3. Place **Retro Light** actors (or add a `RetroLightComponent` to any actor). Add a **Retro Skylight** when the world needs ambient light. The world subsystem picks everything up automatically, in-editor and at runtime.
+3. Place **Retro Light** actors (or add a `RetroLightComponent` to any actor). Add a **Retro Skylight** when the world needs ambient light, and a **Retro Environment** for the plugin's sky and fog. The world subsystem picks everything up automatically, in-editor and at runtime.
 
 ## Materials
 
@@ -44,6 +44,25 @@ Lights and views have **View Channels** (8-bit mask, advanced property; default 
 ### Skylight
 
 Place one **Retro Skylight** actor to provide uniform ambient light for the world. Its `Light Color × Intensity` overrides the project fallback and updates live in editor and at runtime. Disabling or removing it restores the fallback, which is fully black by default. If multiple enabled Retro Skylights exist, the first registered one wins and the subsystem logs a warning.
+
+### Environment: sky and fog
+
+Place one **Retro Environment** actor to add a sky and cheap analytic fog without an engine fog actor, Post Process Volume, or post-process material. It runs as one full-resolution shader pass before depth of field, bloom, and tonemapping. If multiple enabled environments exist, the first registered one wins and the subsystem logs a warning.
+
+Sky modes:
+
+- **Procedural** blends `Horizon Color` into `Zenith Color`.
+- **Cubemap** samples a `TextureCube`.
+- **Equirectangular** samples a 2:1 panorama texture.
+- Actor rotation orients the sky. Texture skies can use bilinear or nearest filtering.
+
+Fog modes are **Linear**, **Exponential**, and **Exponential Squared**. `Start Distance` leaves a clear area around the camera; exponential density 1 reaches roughly 63% at 10,000 cm. Optional height fog analytically integrates an exponential layer instead of ray marching: the actor's Z is the base height and `Height Falloff` is measured per 1,000 cm. `Sky Fog Amount` and `Sky Fog Horizon Falloff` tint only the horizon rather than treating the infinitely distant sky like geometry.
+
+Environment settings and transforms update live in editor and at runtime. With no enabled Retro Environment, no environment draw pass is submitted.
+
+`Retro Scene Capture 2D` defaults to **Final Color HDR**, so it receives the world environment. Other Final Color sources also work. Scene Color, depth, normal, and base-color capture sources are copied before post processing and therefore omit sky/fog; the component logs this once while preserving the selected diagnostic source.
+
+V1 targets desktop SM5+ rendering. Fog is reconstructed from opaque scene depth, so opaque/masked geometry is correct, but translucent pixels can inherit the depth of geometry behind them and After-DOF translucency is not fogged. Local volumes, volumetric shafts, scattering, animated skies, face atlases, fog bands/dither, environment blending, and per-capture overrides are outside v1.
 
 ## Runtime diagnostics
 
