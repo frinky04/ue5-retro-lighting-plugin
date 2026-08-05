@@ -68,6 +68,21 @@ void RetroAccumulateLight(
 	float3 WorldPos, float3 WorldNormal, inout float3 Add, inout float3 DarkMul)
 {
 	float3 Delta = WorldPos - PosR.xyz;
+
+	// Early-out on the squashed (attenuation-space) distance: past the radius
+	// both falloff modes are exactly zero, so skipping the light is bit-identical
+	// to accumulating it. Most pixels are inside only a handful of light radii,
+	// and nearby pixels agree, so this branch is cheap and coherent — it is what
+	// keeps a full light budget affordable per pixel.
+	float3 Squashed = Delta;
+	Squashed.z *= Extra.x;
+	float R = max(PosR.w, 1.0); // matches the clamp inside RetroFalloff
+	float DistSq = dot(Squashed, Squashed);
+	if (DistSq >= R * R)
+	{
+		return;
+	}
+
 	// Geometric (pre-vertical-squash) light->surface direction, shared by the
 	// cone test and the diffuse term.
 	float3 L = Delta * rsqrt(max(dot(Delta, Delta), 1e-8));
@@ -77,13 +92,19 @@ void RetroAccumulateLight(
 	if (Extra.w > 0.5)
 	{
 		float CosA = dot(L, Axis.xyz);
+		// Outside the outer cone the gate is exactly zero — skip the falloff
+		// and diffuse math entirely (same exactness argument as the radius
+		// early-out above).
+		if (CosA <= Extra.z)
+		{
+			return;
+		}
 		// smoothstep(cosOuter -> cosInner), safe when the edges coincide.
 		float T = saturate((CosA - Extra.z) / max(Extra.y - Extra.z, 1e-4));
 		Spot = T * T * (3.0 - 2.0 * T);
 	}
 
-	Delta.z *= Extra.x;
-	float Atten = RetroFalloff(length(Delta), PosR.w, Col.a) * Spot;
+	float Atten = RetroFalloff(sqrt(DistSq), PosR.w, Col.a) * Spot;
 	if (Col.r < 0.0 || Col.g < 0.0 || Col.b < 0.0)
 	{
 		DarkMul *= saturate(1.0 + Col.rgb * Atten);
