@@ -535,6 +535,9 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 	const float DiffuseMode = static_cast<float>(
 		FMath::Clamp(CVarRetroDiffuseMode.GetValueOnGameThread(), 0, 2));
 
+	// Every light fits in one entry: ambient washes fold into the core entry
+	// (composite modes 2/3 — see RetroLightingCommon.ush).
+
 	// Selection pass: winners reserve entries best-score-first. On the main
 	// view ordinary winners stop TransitionHeadroom short of the cap so lights
 	// they evict keep an entry to crossfade out in; never-cull lights (sorted
@@ -545,16 +548,13 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 	int32 NumReserved = 0;
 	for (FCandidate& Candidate : Candidates)
 	{
-		// The ambient companion (bAmbientLight) is a second entry: same spot,
-		// bigger and dimmer — hot core + room wash from one placed light.
-		const int32 EntriesNeeded = Candidate.Light->bAmbientLight ? 2 : 1;
 		const int32 Cap = Candidate.bNeverCull ? MAX_RETRO_LIGHTS : OrdinaryCap;
-		if (NumReserved + EntriesNeeded > Cap)
+		if (NumReserved >= Cap)
 		{
 			++NumSkipped;
-			continue; // A single-entry light later in the list may still fit.
+			continue; // Keep counting skips for the budget-dropped stat.
 		}
-		NumReserved += EntriesNeeded;
+		++NumReserved;
 		Candidate.bSelected = true;
 	}
 
@@ -617,37 +617,45 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 			(Light->Intensity * StyleScale * Candidate.Fade * Candidate.SlotFade * Sign);
 		const float SignedExponent = Light->GetSignedFalloffExponent();
 
-		// Spotlight cone, packed into the extras/axis rows. w = flag; when off the
-		// shader skips the cone test and the light is omnidirectional.
-		const float SpotFlag = Light->bSpotlight ? 1.f : 0.f;
+		// Extra row mode selector (w): 0 omni, 1 spotlight (y/z = cone cosines),
+		// 2 omni composite ambient (y/z = wash intensity/radius scales),
+		// 3 spot composite ambient (cone cosines keep y/z; the wash parameters
+		// ride in the axis row — see RetroLightingCommon.ush). Anti-lights
+		// compose the same way; the shader folds their wash into DarkMul.
+		const bool bSpotComposite = Light->bAmbientLight && Light->bSpotlight;
+		const bool bOmniComposite = Light->bAmbientLight && !Light->bSpotlight;
+		const float SpotFlag = Light->bSpotlight ? (bSpotComposite ? 3.f : 1.f) : 0.f;
 		const float CosInner = Light->bSpotlight ? Light->GetSpotCosInner() : 1.f;
 		const float CosOuter = Light->bSpotlight ? Light->GetSpotCosOuter() : 1.f;
 		const FVector Dir = Light->GetSpotDirection();
 
+		FLinearColor AxisRow(
+			static_cast<float>(Dir.X), static_cast<float>(Dir.Y), static_cast<float>(Dir.Z), DiffuseMode);
+		if (bSpotComposite)
+		{
+			// The wash center rides in the axis length (it always sits on the
+			// beam axis); s/k quantize into w next to the diffuse mode as an
+			// exact float32 integer. Layout comment in RetroLightingCommon.ush.
+			const float WashDist = FMath::Max(
+				static_cast<float>(FVector::Dist(Pos, Light->GetAmbientWashLocation())), 1.f);
+			const int32 SQ = FMath::Clamp(FMath::RoundToInt(Light->AmbientIntensityScale * 100.f), 0, 400);
+			const int32 KQ = FMath::Clamp(FMath::RoundToInt((Light->AmbientRadiusScale - 1.f) * 20.f), 0, 300);
+			const int32 Packed = static_cast<int32>(DiffuseMode) + 4 * (SQ + 401 * KQ);
+			AxisRow = FLinearColor(
+				static_cast<float>(Dir.X) * WashDist,
+				static_cast<float>(Dir.Y) * WashDist,
+				static_cast<float>(Dir.Z) * WashDist,
+				static_cast<float>(Packed));
+		}
+
 		SetRow(NumLights, 0, FLinearColor(
 			static_cast<float>(Pos.X), static_cast<float>(Pos.Y), static_cast<float>(Pos.Z), Light->Radius));
 		SetRow(NumLights, 1, FLinearColor(Col.R, Col.G, Col.B, SignedExponent));
-		SetRow(NumLights, 2, FLinearColor(Light->VerticalFalloff, CosInner, CosOuter, SpotFlag));
-		SetRow(NumLights, 3, FLinearColor(
-			static_cast<float>(Dir.X), static_cast<float>(Dir.Y), static_cast<float>(Dir.Z), DiffuseMode));
+		SetRow(NumLights, 2, bOmniComposite
+			? FLinearColor(Light->VerticalFalloff, Light->AmbientIntensityScale, Light->AmbientRadiusScale, 2.f)
+			: FLinearColor(Light->VerticalFalloff, CosInner, CosOuter, SpotFlag));
+		SetRow(NumLights, 3, AxisRow);
 		++NumLights;
-
-		if (Light->bAmbientLight)
-		{
-			// The wash is omnidirectional (bounce light scatters) and, for
-			// spotlights, centered where the beam lands instead of at the fixture.
-			const FLinearColor AmbCol = Col * Light->AmbientIntensityScale;
-			const FVector AmbPos = Light->GetAmbientWashLocation();
-			SetRow(NumLights, 0, FLinearColor(
-				static_cast<float>(AmbPos.X), static_cast<float>(AmbPos.Y), static_cast<float>(AmbPos.Z),
-				Light->Radius * Light->AmbientRadiusScale));
-			SetRow(NumLights, 1, FLinearColor(AmbCol.R, AmbCol.G, AmbCol.B, SignedExponent));
-			SetRow(NumLights, 2, FLinearColor(Light->VerticalFalloff, 1.f, 1.f, 0.f));
-			// Diffuse mode 0: a bounce wash arrives from everywhere, so facing
-			// it away from the fixture would just re-darken what it is there to fill.
-			SetRow(NumLights, 3, FLinearColor(0.f, 0.f, 0.f, 0.f));
-			++NumLights;
-		}
 	};
 
 	for (const FCandidate& Candidate : Candidates)
@@ -664,9 +672,8 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 	{
 		for (const FCandidate& Candidate : Candidates)
 		{
-			const int32 EntriesNeeded = Candidate.Light->bAmbientLight ? 2 : 1;
 			if (!Candidate.bSelected && Candidate.SlotFade > 0.f &&
-				NumLights + EntriesNeeded <= MAX_RETRO_LIGHTS)
+				NumLights < MAX_RETRO_LIGHTS)
 			{
 				PackCandidate(Candidate);
 			}
@@ -683,7 +690,7 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 	{
 		bWarnedTooManyLights = true;
 		UE_LOG(LogRetroLighting, Warning,
-			TEXT("Retro light slots exhausted in world '%s' — %d in-range light(s) dropped (cap %d entries; ambient companions use two)."),
+			TEXT("Retro light slots exhausted in world '%s' — %d in-range light(s) dropped (cap %d entries)."),
 			*GetNameSafe(World), NumSkipped, MAX_RETRO_LIGHTS);
 	}
 

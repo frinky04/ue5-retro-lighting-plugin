@@ -33,7 +33,7 @@ Anything using a material rooted at `M_RetroWorld` is lit by the plugin. Three w
 - **Light Style** — Quake-style animation string (`a`..`z` = brightness 0..~2, one char per 0.1s, looping). E.g. flicker, pulse.
 - **Audio Component** — pick an audio component on the same actor and its volume follows the light: silent while off, scaled by the Light Style brightness while on (same clock as the renderer, so a flickering light gets a matching flickering hum). **Audio Volume Scale** multiplies on top.
 - **Anti-Light (Negative)** — darkens proportionally with the same falloff; use to kill leaks or carve dark corners.
-- **Ambient Light** — adds a bigger, dimmer companion light for a two-band look (uses a second light slot).
+- **Ambient Light** — adds a bigger, dimmer wash around the light for a two-band look (spotlights: centered where the beam lands). Computed inside the light's own budget slot.
 - **Never Cull or Fade** *(advanced)* — keeps the light at full strength regardless of view distance and prioritizes it when the budget fills. Use extremely sparingly: it can displace visible lights, and the hard 64-entry limit still applies.
 
 Budget: 64 simultaneous lights. Distant lights fade out and free their slots; when it still overflows, slots go to the lights estimated brightest at the view (base intensity × color luminance over squared distance — flicker styles don't churn the ranking). Lights already holding a slot get a small score bonus so near-ties don't flip-flop, and slot wins/losses crossfade over `LightTransitionTime` (a few slots are held in reserve so evicted lights can fade out even at full budget) — churn dims smoothly instead of popping.
@@ -67,7 +67,7 @@ V1 targets desktop SM5+ rendering. Fog is reconstructed from opaque scene depth,
 
 ## Runtime diagnostics
 
-Run `stat RetroLighting` in the console to display the subsystem's CPU timings and its live light-budget snapshot. The counters show registered and enabled lights, in-range candidates, lights removed by distance culling, lights dropped because the 64-entry budget is full, and the number of entries uploaded to the material parameter collection. Ambient companions consume and appear as a second uploaded entry.
+Run `stat RetroLighting` in the console to display the subsystem's CPU timings and its live light-budget snapshot. The counters show registered and enabled lights, in-range candidates, lights removed by distance culling, lights dropped because the 64-entry budget is full, and the number of entries uploaded to the material parameter collection. Every light — ambient washes included — uses exactly one entry.
 
 In editor sessions with more than one supported world, counters describe the world processed most recently; timings use Unreal's normal stat aggregation.
 

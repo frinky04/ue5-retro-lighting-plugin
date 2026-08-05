@@ -131,8 +131,8 @@ public:
 	/**
 	 * WARNING: Keeps this light at full strength regardless of view distance and
 	 * gives it priority over ordinary lights when the dynamic light budget fills.
-	 * Use extremely sparingly: it always consumes one slot (two with Ambient
-	 * Light) and can displace visible lights. The hard 64-entry limit still applies.
+	 * Use extremely sparingly: it always consumes one slot and can displace
+	 * visible lights. The hard 64-entry limit still applies.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Retro Light", AdvancedDisplay,
 		meta = (DisplayName = "Never Cull or Fade"))
@@ -150,10 +150,10 @@ public:
 	bool bNegative = false;
 
 	/**
-	 * Adds a companion light at the same position: bigger and dimmer, giving
-	 * the HROT-style two-band look (hot core + room-filling wash) from one
-	 * placed light. The companion consumes a second slot in the dynamic light
-	 * budget and follows LightStyle/enable state.
+	 * Adds a bigger, dimmer wash around the light, giving the HROT-style
+	 * two-band look (hot core + room-filling wash) from one placed light. The
+	 * wash is centered on the light (spotlights: where the beam lands), folds
+	 * into the light's own budget slot, and follows LightStyle/enable state.
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Retro Light")
 	bool bAmbientLight = false;

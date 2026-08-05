@@ -28,9 +28,18 @@ class UMaterialParameterCollection;
  *     row 0 = xyz world position, w = radius
  *     row 1 = rgb Color*Intensity*StyleScale (negative = anti-light),
  *             a = signed falloff exponent (sign selects mode, see RetroFalloff)
- *     row 2 = x vertical falloff scale, y cos(inner cone), z cos(outer cone),
- *             w spotlight flag
- *     row 3 = xyz world-space cone axis (unit), w diffuse mode
+ *     row 2 = x vertical falloff scale, w mode selector:
+ *               0 = omni (y/z unused, uploaded as 1)
+ *               1 = spotlight: y cos(inner cone), z cos(outer cone)
+ *               2 = omni composite ambient: y wash intensity scale, z wash
+ *                   radius scale
+ *               3 = spot composite ambient: y/z cone cosines as mode 1; wash
+ *                   parameters ride in row 3 (axis * wash distance, w packs
+ *                   diffuse mode + quantized wash scales)
+ *             (composite modes fold the ambient companion into one entry —
+ *              see RetroAccumulateLight in RetroLightingCommon.ush)
+ *     row 3 = xyz world-space cone axis (unit; mode 3: axis * wash distance),
+ *             w diffuse mode (mode 3: packed — see RetroLightingCommon.ush)
  *             (RetroLighting.DiffuseMode: 0 none, 1 half lambert, 2 lambert —
  *             see RetroDiffuse in RetroLightingCommon.ush)
  *

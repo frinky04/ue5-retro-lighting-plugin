@@ -54,9 +54,32 @@ float RetroDiffuse(float3 ToLight, float3 N, float Mode)
 //   PosR  = xyz world position, w = radius
 //   Col   = rgb Color*Intensity*StyleScale, a = signed falloff exponent
 //   Extra = x vertical falloff scale (>1 squashes the volume into a disc,
-//           0 = vertical cylinder), y cos(inner cone), z cos(outer cone),
-//           w spotlight flag (1 = cone)
-//   Axis  = xyz world-space cone axis (unit), w diffuse mode (RETRO_DIFFUSE_*)
+//           0 = vertical cylinder), w mode selector:
+//             0 = omni;      y/z unused (uploaded as 1)
+//             1 = spotlight; y cos(inner cone), z cos(outer cone)
+//             2 = omni composite ambient (hot core + built-in wash);
+//                 y = wash intensity scale, z = wash radius scale
+//             3 = spot composite ambient; y/z = cone cosines as mode 1,
+//                 wash parameters ride in the Axis row (below)
+//   Axis  = xyz world-space cone axis, w diffuse mode (RETRO_DIFFUSE_*).
+//           Mode 3 only: xyz = axis * WashDistance (the wash center sits that
+//           far down the beam — length recovers the distance, normalize the
+//           axis), and w packs three values into an exact float32 integer:
+//             w = DiffuseMode + 4 * (SQ + 401 * KQ)
+//           SQ = round(WashIntensityScale * 100)   in [0, 400]
+//           KQ = round((WashRadiusScale - 1) * 20) in [0, 300]
+//           (max 482,802 < 2^24, so every value is exactly representable).
+//
+// Composite modes fold what used to be a second "ambient companion" entry
+// into the core light's entry: the contribution becomes the two-length-scale
+// sum  core(d) + s * f(dw, k*R, E)  where dw is distance to the wash center —
+// the fixture for omni lights, the beam's landing point for spotlights. This
+// is exactly the superposition the two entries produced (the wash is
+// omnidirectional and diffuse-free, matching the companion's uploaded state),
+// with s and k quantized to steps of 0.01 and 0.05 in mode 3. Anti-light
+// composites keep the two-multiply form (a product of saturates is not a
+// saturate of the sum), so every light — including anti-ambients — fits in
+// one entry.
 //
 // Negative colors are anti-lights: instead of subtracting (which clips to a
 // black blob wherever local light is low), they darken PROPORTIONALLY —
@@ -68,20 +91,52 @@ void RetroAccumulateLight(
 	float3 WorldPos, float3 WorldNormal, inout float3 Add, inout float3 DarkMul)
 {
 	float3 Delta = WorldPos - PosR.xyz;
+	bool bSpotComposite = Extra.w > 2.5;
+	bool bComposite = Extra.w > 1.5;
+	bool bSpot = bSpotComposite || (Extra.w > 0.5 && Extra.w < 1.5);
+
+	// Decode the axis row. Modes 0-2 upload a unit axis and a plain diffuse
+	// mode; mode 3 uploads axis * WashDistance and packs (diffuse mode, wash
+	// intensity scale, wash radius scale) into Axis.w — see the layout comment.
+	float3 AxisDir = Axis.xyz;
+	float DiffuseMode = Axis.w;
+	float WashDist = 0.0;   // wash center offset down the axis (0 = at fixture)
+	float WashS = Extra.y;  // mode 2 carries the wash scales in Extra
+	float WashK = Extra.z;
+	if (bSpotComposite)
+	{
+		float AxisLen = length(Axis.xyz);
+		WashDist = AxisLen;
+		AxisDir = Axis.xyz / max(AxisLen, 1e-4);
+		int Packed = (int)round(Axis.w);
+		DiffuseMode = (float)(Packed % 4);
+		int SK = Packed / 4;
+		WashS = (float)(SK % 401) * 0.01;
+		WashK = 1.0 + (float)(SK / 401) * 0.05;
+	}
 
 	// Early-out on the squashed (attenuation-space) distance: past the radius
 	// both falloff modes are exactly zero, so skipping the light is bit-identical
 	// to accumulating it. Most pixels are inside only a handful of light radii,
 	// and nearby pixels agree, so this branch is cheap and coherent — it is what
-	// keeps a full light budget affordable per pixel.
+	// keeps a full light budget affordable per pixel. Composite entries reach to
+	// their wash sphere: its center sits WashDist down the axis, so pad the
+	// radius by that offset (scaled conservatively for the vertical squash).
 	float3 Squashed = Delta;
 	Squashed.z *= Extra.x;
 	float R = max(PosR.w, 1.0); // matches the clamp inside RetroFalloff
+	float OuterR = R;
+	if (bComposite)
+	{
+		float WashR = max(PosR.w * WashK, 1.0);
+		OuterR = max(R, WashR + WashDist * max(1.0, Extra.x));
+	}
 	float DistSq = dot(Squashed, Squashed);
-	if (DistSq >= R * R)
+	if (DistSq >= OuterR * OuterR)
 	{
 		return;
 	}
+	float Dist = sqrt(DistSq);
 
 	// Geometric (pre-vertical-squash) light->surface direction, shared by the
 	// cone test and the diffuse term.
@@ -89,30 +144,53 @@ void RetroAccumulateLight(
 
 	// Spotlight: gate by the angle between the cone axis and that direction.
 	float Spot = 1.0;
-	if (Extra.w > 0.5)
+	if (bSpot)
 	{
-		float CosA = dot(L, Axis.xyz);
-		// Outside the outer cone the gate is exactly zero — skip the falloff
-		// and diffuse math entirely (same exactness argument as the radius
-		// early-out above).
+		float CosA = dot(L, AxisDir);
 		if (CosA <= Extra.z)
 		{
-			return;
+			// Outside the outer cone the core is exactly zero. A plain
+			// spotlight can skip all remaining math; a spot composite still
+			// owes its omnidirectional wash.
+			if (!bSpotComposite)
+			{
+				return;
+			}
+			Spot = 0.0;
 		}
-		// smoothstep(cosOuter -> cosInner), safe when the edges coincide.
-		float T = saturate((CosA - Extra.z) / max(Extra.y - Extra.z, 1e-4));
-		Spot = T * T * (3.0 - 2.0 * T);
+		else
+		{
+			// smoothstep(cosOuter -> cosInner), safe when the edges coincide.
+			float T = saturate((CosA - Extra.z) / max(Extra.y - Extra.z, 1e-4));
+			Spot = T * T * (3.0 - 2.0 * T);
+		}
 	}
 
-	float Atten = RetroFalloff(sqrt(DistSq), PosR.w, Col.a) * Spot;
+	float Atten = RetroFalloff(Dist, PosR.w, Col.a) * Spot;
+
+	// Built-in wash: omnidirectional and diffuse-free, exactly like the
+	// two-entry ambient companion it replaces, measured from the wash center
+	// (the fixture for omni, the beam landing for spotlights).
+	float WashAtten = 0.0;
+	if (bComposite)
+	{
+		float3 WashDelta = Delta - AxisDir * WashDist;
+		WashDelta.z *= Extra.x;
+		WashAtten = WashS * RetroFalloff(length(WashDelta), PosR.w * WashK, Col.a);
+	}
+
 	if (Col.r < 0.0 || Col.g < 0.0 || Col.b < 0.0)
 	{
+		// Anti-light composites darken in two multiplies, exactly like the two
+		// entries they fold: a product of saturates is not a saturate of the
+		// sum. The wash multiply is 1 when WashAtten is 0.
 		DarkMul *= saturate(1.0 + Col.rgb * Atten);
+		DarkMul *= saturate(1.0 + Col.rgb * WashAtten);
 	}
 	else
 	{
 		float3 N = WorldNormal * rsqrt(max(dot(WorldNormal, WorldNormal), 1e-8));
-		Add += Col.rgb * Atten * RetroDiffuse(-L, N, Axis.w);
+		Add += Col.rgb * (Atten * RetroDiffuse(-L, N, DiffuseMode) + WashAtten);
 	}
 }
 
