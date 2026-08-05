@@ -73,6 +73,8 @@ In editor sessions with more than one supported world, counters describe the wor
 
 ## Experimental
 
+`RetroLighting.VertexLighting 1` evaluates the light loop per vertex (Gouraud) instead of per pixel — much cheaper on dense scenes and closer to Quake/PSX-era shading, at the cost of banding across large polygons and tight spotlights slipping between vertices. It's a live toggle (the generated material carries both paths and a flag selects one), so compare looks with a single console command. Requires re-running **Tools > Retro Lighting > Create/Repair Retro Material Assets** once after updating to a plugin version that includes it.
+
 `RetroLighting.DiffuseMode` adds a normal-facing term to the per-light falloff: `0` (default) keeps the original position-only look, `1` is half lambert (`(N·L * 0.5 + 0.5)²` — shaded but never fully dark), `2` is plain lambert for comparison. It uses the vertex normal (unlit materials never evaluate a normal map), and ambient companion entries and anti-lights stay omnidirectional so room washes and darkening are unaffected. Change it live in the console; no recompile or reimport needed.
 
 ## Settings

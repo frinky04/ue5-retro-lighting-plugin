@@ -24,6 +24,8 @@ class UMaterialParameterCollection;
  *
  * Vector parameter layout (order matters — see HACK SURFACE below):
  *   [0]                = Meta: rgb = effective global ambient, a = light count
+ *                        (+0.5 = evaluate the loop per vertex — see
+ *                        RetroLighting.VertexLighting and the factory nodes)
  *   [1 + i*4 + row]    = light entry i, rows 0..3:
  *     row 0 = xyz world position, w = radius
  *     row 1 = rgb Color*Intensity*StyleScale (negative = anti-light),

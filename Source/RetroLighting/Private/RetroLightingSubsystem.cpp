@@ -35,6 +35,15 @@ static TAutoConsoleVariable<int32> CVarRetroFullbright(
 	TEXT("1 = override GlobalAmbient with white on all retro materials so dark areas are navigable (Quake r_fullbright)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarRetroVertexLighting(
+	TEXT("RetroLighting.VertexLighting"),
+	0,
+	TEXT("1 = evaluate the retro light loop per vertex (Gouraud) instead of per pixel.\n")
+	TEXT("Much cheaper on dense scenes and period-authentic, but lighting bands across\n")
+	TEXT("large polygons and tight spotlights can slip between vertices. Live toggle;\n")
+	TEXT("no recompile."),
+	ECVF_Default);
+
 static TAutoConsoleVariable<int32> CVarRetroDiffuseMode(
 	TEXT("RetroLighting.DiffuseMode"),
 	0,
@@ -694,9 +703,13 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 			*GetNameSafe(World), NumSkipped, MAX_RETRO_LIGHTS);
 	}
 
-	// Meta last: rgb = effective ambient, a = entry count. Stale rows past the
-	// count are never read by the shader, so they don't need zeroing.
+	// Meta last: rgb = effective ambient, a = entry count, +0.5 when the light
+	// loop should run per vertex (Gouraud) — the generated material contains
+	// both stage nodes and this flag selects which one runs. Stale rows past
+	// the count are never read by the shader, so they don't need zeroing.
+	const float VertexFlag = CVarRetroVertexLighting.GetValueOnGameThread() != 0 ? 0.5f : 0.f;
 	const FLinearColor GlobalAmbient = GetEffectiveGlobalAmbient(AmbientOverride);
 	Instance->SetVectorParameterValue(RetroLightingChannel::GetMetaParamName(),
-		FLinearColor(GlobalAmbient.R, GlobalAmbient.G, GlobalAmbient.B, static_cast<float>(NumLights)));
+		FLinearColor(GlobalAmbient.R, GlobalAmbient.G, GlobalAmbient.B,
+			static_cast<float>(NumLights) + VertexFlag));
 }

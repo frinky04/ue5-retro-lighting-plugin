@@ -34,6 +34,9 @@ public:
 	//~ FTickableGameObject
 	virtual void Tick(float DeltaTime) override;
 	virtual bool IsTickableInEditor() const override { return true; }
+	// Keep uploading while the game is paused so lights stay live for pause
+	// menus and captures; styles/audio run off the same tick and keep animating.
+	virtual bool IsTickableWhenPaused() const override { return true; }
 	virtual TStatId GetStatId() const override;
 
 	void RegisterLight(URetroLightComponent* Light);

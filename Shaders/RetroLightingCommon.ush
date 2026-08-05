@@ -136,38 +136,6 @@ void RetroAccumulateLight(
 	{
 		return;
 	}
-	float Dist = sqrt(DistSq);
-
-	// Geometric (pre-vertical-squash) light->surface direction, shared by the
-	// cone test and the diffuse term.
-	float3 L = Delta * rsqrt(max(dot(Delta, Delta), 1e-8));
-
-	// Spotlight: gate by the angle between the cone axis and that direction.
-	float Spot = 1.0;
-	if (bSpot)
-	{
-		float CosA = dot(L, AxisDir);
-		if (CosA <= Extra.z)
-		{
-			// Outside the outer cone the core is exactly zero. A plain
-			// spotlight can skip all remaining math; a spot composite still
-			// owes its omnidirectional wash.
-			if (!bSpotComposite)
-			{
-				return;
-			}
-			Spot = 0.0;
-		}
-		else
-		{
-			// smoothstep(cosOuter -> cosInner), safe when the edges coincide.
-			float T = saturate((CosA - Extra.z) / max(Extra.y - Extra.z, 1e-4));
-			Spot = T * T * (3.0 - 2.0 * T);
-		}
-	}
-
-	float Atten = RetroFalloff(Dist, PosR.w, Col.a) * Spot;
-
 	// Built-in wash: omnidirectional and diffuse-free, exactly like the
 	// two-entry ambient companion it replaces, measured from the wash center
 	// (the fixture for omni, the beam landing for spotlights).
@@ -179,18 +147,61 @@ void RetroAccumulateLight(
 		WashAtten = WashS * RetroFalloff(length(WashDelta), PosR.w * WashK, Col.a);
 	}
 
+	// Core light — guarded by the CORE radius, not the composite outer reach:
+	// past R every term below is exactly zero, and in a composite's wash-only
+	// shell (most of the wash's area) this skip is what the separate core
+	// entry used to get from its own early-out before the fold.
+	float CoreAtten = 0.0;
+	float Diffuse = 1.0;
+	if (DistSq < R * R)
+	{
+		// Geometric (pre-vertical-squash) light->surface direction, shared by
+		// the cone test and the diffuse term.
+		float3 L = Delta * rsqrt(max(dot(Delta, Delta), 1e-8));
+
+		// Spotlight: gate by the angle between the cone axis and that direction.
+		float Spot = 1.0;
+		if (bSpot)
+		{
+			float CosA = dot(L, AxisDir);
+			if (CosA <= Extra.z)
+			{
+				// Outside the outer cone the core is exactly zero. A plain
+				// spotlight can skip all remaining math; a spot composite
+				// still owes its omnidirectional wash.
+				if (!bSpotComposite)
+				{
+					return;
+				}
+				Spot = 0.0;
+			}
+			else
+			{
+				// smoothstep(cosOuter -> cosInner), safe when the edges coincide.
+				float T = saturate((CosA - Extra.z) / max(Extra.y - Extra.z, 1e-4));
+				Spot = T * T * (3.0 - 2.0 * T);
+			}
+		}
+		if (Spot > 0.0)
+		{
+			CoreAtten = RetroFalloff(sqrt(DistSq), PosR.w, Col.a) * Spot;
+			float3 N = WorldNormal * rsqrt(max(dot(WorldNormal, WorldNormal), 1e-8));
+			Diffuse = RetroDiffuse(-L, N, DiffuseMode);
+		}
+	}
+
 	if (Col.r < 0.0 || Col.g < 0.0 || Col.b < 0.0)
 	{
 		// Anti-light composites darken in two multiplies, exactly like the two
 		// entries they fold: a product of saturates is not a saturate of the
-		// sum. The wash multiply is 1 when WashAtten is 0.
-		DarkMul *= saturate(1.0 + Col.rgb * Atten);
+		// sum. Each multiply is 1 when its attenuation is 0. The diffuse term
+		// never applies to anti-lights (darkening is not surface-facing).
+		DarkMul *= saturate(1.0 + Col.rgb * CoreAtten);
 		DarkMul *= saturate(1.0 + Col.rgb * WashAtten);
 	}
 	else
 	{
-		float3 N = WorldNormal * rsqrt(max(dot(WorldNormal, WorldNormal), 1e-8));
-		Add += Col.rgb * (Atten * RetroDiffuse(-L, N, DiffuseMode) + WashAtten);
+		Add += Col.rgb * (CoreAtten * Diffuse + WashAtten);
 	}
 }
 
