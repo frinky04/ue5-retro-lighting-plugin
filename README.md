@@ -31,11 +31,12 @@ Anything using a material rooted at `M_RetroWorld` is lit by the plugin. Three w
 - **Vertical Falloff** — squash the light vertically (>1 for ceiling lamps that shouldn't climb walls, 0 for a cylinder).
 - **Spotlight** — cone mode aimed down the component's +X axis, with inner/outer angles.
 - **Light Style** — Quake-style animation string (`a`..`z` = brightness 0..~2, one char per 0.1s, looping). E.g. flicker, pulse.
+- **Audio Component** — pick an audio component on the same actor and its volume follows the light: silent while off, scaled by the Light Style brightness while on (same clock as the renderer, so a flickering light gets a matching flickering hum). **Audio Volume Scale** multiplies on top.
 - **Anti-Light (Negative)** — darkens proportionally with the same falloff; use to kill leaks or carve dark corners.
 - **Ambient Light** — adds a bigger, dimmer companion light for a two-band look (uses a second light slot).
 - **Never Cull or Fade** *(advanced)* — keeps the light at full strength regardless of view distance and prioritizes it when the budget fills. Use extremely sparingly: it can displace visible lights, and the hard 64-entry limit still applies.
 
-Budget: 64 simultaneous lights. Distant lights fade out and free their slots; when it still overflows, nearest lights win and the last slots rank-fade.
+Budget: 64 simultaneous lights. Distant lights fade out and free their slots; when it still overflows, slots go to the lights estimated brightest at the view (base intensity × color luminance over squared distance — flicker styles don't churn the ranking). Lights already holding a slot get a small score bonus so near-ties don't flip-flop, and slot wins/losses crossfade over `LightTransitionTime` (a few slots are held in reserve so evicted lights can fade out even at full budget) — churn dims smoothly instead of popping.
 
 ### Per-view lighting
 
@@ -70,9 +71,13 @@ Run `stat RetroLighting` in the console to display the subsystem's CPU timings a
 
 In editor sessions with more than one supported world, counters describe the world processed most recently; timings use Unreal's normal stat aggregation.
 
+## Experimental
+
+`RetroLighting.DiffuseMode` adds a normal-facing term to the per-light falloff: `0` (default) keeps the original position-only look, `1` is half lambert (`(N·L * 0.5 + 0.5)²` — shaded but never fully dark), `2` is plain lambert for comparison. It uses the vertex normal (unlit materials never evaluate a normal map), and ambient companion entries and anti-lights stay omnidirectional so room washes and darkening are unaffected. Change it live in the console; no recompile or reimport needed.
+
 ## Settings
 
-**Project Settings → Plugins → Retro Lighting**: `GlobalAmbient` (black by default; fallback used only when no enabled Retro Skylight exists), `LightCullDistance` / `LightFadeBand` (distance culling).
+**Project Settings → Plugins → Retro Lighting**: `GlobalAmbient` (black by default; fallback used only when no enabled Retro Skylight exists), `LightCullDistance` / `LightFadeBand` (distance culling), `LightTransitionTime` (slot win/loss crossfade; 0 = instant).
 
 ## Editor niceties
 

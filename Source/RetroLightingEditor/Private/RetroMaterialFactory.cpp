@@ -28,6 +28,7 @@
 #include "Materials/MaterialExpressionMaterialFunctionCall.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
+#include "Materials/MaterialExpressionVertexNormalWS.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialFunction.h"
 #include "Materials/MaterialParameterCollection.h"
@@ -75,6 +76,15 @@ namespace
 		TexCoord->MaterialExpressionEditorY = Y;
 		Mat->GetExpressionCollection().AddExpression(TexCoord);
 		return TexCoord;
+	}
+
+	UMaterialExpressionVertexNormalWS* MakeVertexNormal(UMaterial* Mat, int32 X, int32 Y)
+	{
+		UMaterialExpressionVertexNormalWS* Normal = NewObject<UMaterialExpressionVertexNormalWS>(Mat);
+		Normal->MaterialExpressionEditorX = X;
+		Normal->MaterialExpressionEditorY = Y;
+		Mat->GetExpressionCollection().AddExpression(Normal);
+		return Normal;
 	}
 
 	UMaterialExpressionWorldPosition* MakeWorldPosition(UMaterial* Mat, int32 X, int32 Y)
@@ -390,6 +400,12 @@ void URetroMaterialFactory::BuildWorldFunction(UMaterialFunction* Function)
 	UMaterialExpressionFunctionInput* WorldPosition = MakeFunctionInput(
 		Function, InputIds, TEXT("WorldPosition"), FunctionInput_Vector3,
 		FVector4f(0.f, 0.f, 0.f, 0.f), 1, -950, -60);
+	// Only used when a diffuse mode is active (RetroLighting.DiffuseMode);
+	// callers that leave it unconnected get the straight-up default and, with
+	// the mode off, the position-only look is unchanged either way.
+	UMaterialExpressionFunctionInput* WorldNormal = MakeFunctionInput(
+		Function, InputIds, TEXT("WorldNormal"), FunctionInput_Vector3,
+		FVector4f(0.f, 0.f, 1.f, 0.f), 2, -950, 20);
 
 	// Referencing the collection through a normal node makes the material bind
 	// its uniform buffer (as MaterialCollection0) and hands the Custom node
@@ -399,7 +415,7 @@ void URetroMaterialFactory::BuildWorldFunction(UMaterialFunction* Function)
 	Meta->ParameterName = RetroLightingChannel::GetMetaParamName();
 	Meta->ParameterId = Collection->GetParameterId(Meta->ParameterName);
 	Meta->MaterialExpressionEditorX = -950;
-	Meta->MaterialExpressionEditorY = 100;
+	Meta->MaterialExpressionEditorY = 180;
 	Function->GetExpressionCollection().AddExpression(Meta);
 
 	UMaterialExpressionCustom* Custom = NewObject<UMaterialExpressionCustom>(Function);
@@ -425,13 +441,14 @@ void URetroMaterialFactory::BuildWorldFunction(UMaterialFunction* Function)
 		"        MaterialCollection0.Vectors[Base + 1],\n"
 		"        MaterialCollection0.Vectors[Base + 2],\n"
 		"        MaterialCollection0.Vectors[Base + 3],\n"
-		"        WorldPosition, Add, DarkMul);\n"
+		"        WorldPosition, WorldNormal, Add, DarkMul);\n"
 		"}\n"
 		"return BaseColor * max((Meta.rgb + Add) * DarkMul, 0.0);\n"),
 		MAX_RETRO_LIGHTS, RETRO_LIGHT_DATA_ROWS);
 	Custom->Inputs.Empty();
 	AddCustomInput(Custom, TEXT("BaseColor"), BaseColor);
 	AddCustomInput(Custom, TEXT("WorldPosition"), WorldPosition);
+	AddCustomInput(Custom, TEXT("WorldNormal"), WorldNormal);
 	AddCustomInput(Custom, TEXT("Meta"), Meta);
 	Custom->MaterialExpressionEditorX = -460;
 	Custom->MaterialExpressionEditorY = 80;
@@ -454,9 +471,13 @@ void URetroMaterialFactory::BuildWorldMaterial(UMaterial* Mat)
 	Albedo->Coordinates.Connect(0, UV0);
 
 	UMaterialExpressionWorldPosition* WorldPosition = MakeWorldPosition(Mat, -900, -40);
+	// Vertex (not pixel) normal: unlit materials never evaluate the Normal
+	// input, so a tangent-space normal map would not reach the shading here.
+	UMaterialExpressionVertexNormalWS* VertexNormal = MakeVertexNormal(Mat, -900, 80);
 	UMaterialExpressionMaterialFunctionCall* FunctionCall = MakeFunctionCall(Mat, WorldFunction, -520, -120);
 	ConnectFunctionInput(FunctionCall, TEXT("BaseColor"), Albedo, 0);
 	ConnectFunctionInput(FunctionCall, TEXT("WorldPosition"), WorldPosition);
+	ConnectFunctionInput(FunctionCall, TEXT("WorldNormal"), VertexNormal);
 
 	Mat->GetEditorOnlyData()->EmissiveColor.Connect(0, FunctionCall);
 	// Albedo alpha remains available so instances can override Blend Mode to Masked.

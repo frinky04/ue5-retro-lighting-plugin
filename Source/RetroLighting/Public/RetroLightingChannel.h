@@ -30,7 +30,9 @@ class UMaterialParameterCollection;
  *             a = signed falloff exponent (sign selects mode, see RetroFalloff)
  *     row 2 = x vertical falloff scale, y cos(inner cone), z cos(outer cone),
  *             w spotlight flag
- *     row 3 = xyz world-space cone axis (unit), w reserved
+ *     row 3 = xyz world-space cone axis (unit), w diffuse mode
+ *             (RetroLighting.DiffuseMode: 0 none, 1 half lambert, 2 lambert —
+ *             see RetroDiffuse in RetroLightingCommon.ush)
  *
  * ---------------------------------------------------------------------------
  * HACK SURFACE — maintained assumptions about engine internals (UE 5.7).

@@ -24,30 +24,58 @@ float RetroFalloff(float Dist, float Radius, float SignedExponent)
 	return A * A / (1.0 + Core * Core);
 }
 
+// Normal-facing term, selected per light entry by the diffuse mode in Axis.w
+// (the subsystem writes RetroLighting.DiffuseMode there). ToLight is the unit
+// surface->light direction, N the unit surface normal.
+//   0 = None        — the original position-only look, no normal term at all.
+//   1 = Half Lambert — Valve wrap: (N.L * 0.5 + 0.5)^2. Never fully dark, so
+//       back faces still read as shaded rather than flat black.
+//   2 = Lambert     — saturate(N.L), for comparison against half lambert.
+#define RETRO_DIFFUSE_NONE 0.0
+#define RETRO_DIFFUSE_HALF_LAMBERT 1.0
+#define RETRO_DIFFUSE_LAMBERT 2.0
+
+float RetroDiffuse(float3 ToLight, float3 N, float Mode)
+{
+	if (Mode < 0.5)
+	{
+		return 1.0;
+	}
+	float NdotL = dot(N, ToLight);
+	if (Mode < 1.5)
+	{
+		float Half = NdotL * 0.5 + 0.5;
+		return Half * Half;
+	}
+	return saturate(NdotL);
+}
+
 // Accumulates one light entry. Row layout (see RetroLightingChannel.h):
 //   PosR  = xyz world position, w = radius
 //   Col   = rgb Color*Intensity*StyleScale, a = signed falloff exponent
 //   Extra = x vertical falloff scale (>1 squashes the volume into a disc,
 //           0 = vertical cylinder), y cos(inner cone), z cos(outer cone),
 //           w spotlight flag (1 = cone)
-//   Axis  = xyz world-space cone axis (unit), w reserved
+//   Axis  = xyz world-space cone axis (unit), w diffuse mode (RETRO_DIFFUSE_*)
 //
 // Negative colors are anti-lights: instead of subtracting (which clips to a
 // black blob wherever local light is low), they darken PROPORTIONALLY —
 // DarkMul scales the total, so Intensity 1 removes all light at the center,
-// 0.3 removes 30%, fading with the same falloff.
+// 0.3 removes 30%, fading with the same falloff. Anti-lights ignore the
+// diffuse mode: darkening a room is not a surface-facing effect.
 void RetroAccumulateLight(
 	float4 PosR, float4 Col, float4 Extra, float4 Axis,
-	float3 WorldPos, inout float3 Add, inout float3 DarkMul)
+	float3 WorldPos, float3 WorldNormal, inout float3 Add, inout float3 DarkMul)
 {
 	float3 Delta = WorldPos - PosR.xyz;
+	// Geometric (pre-vertical-squash) light->surface direction, shared by the
+	// cone test and the diffuse term.
+	float3 L = Delta * rsqrt(max(dot(Delta, Delta), 1e-8));
 
-	// Spotlight: gate by the angle between the cone axis and the light->surface
-	// direction, using the geometric (pre-vertical-squash) delta.
+	// Spotlight: gate by the angle between the cone axis and that direction.
 	float Spot = 1.0;
 	if (Extra.w > 0.5)
 	{
-		float3 L = Delta * rsqrt(max(dot(Delta, Delta), 1e-8));
 		float CosA = dot(L, Axis.xyz);
 		// smoothstep(cosOuter -> cosInner), safe when the edges coincide.
 		float T = saturate((CosA - Extra.z) / max(Extra.y - Extra.z, 1e-4));
@@ -62,7 +90,8 @@ void RetroAccumulateLight(
 	}
 	else
 	{
-		Add += Col.rgb * Atten;
+		float3 N = WorldNormal * rsqrt(max(dot(WorldNormal, WorldNormal), 1e-8));
+		Add += Col.rgb * Atten * RetroDiffuse(-L, N, Axis.w);
 	}
 }
 

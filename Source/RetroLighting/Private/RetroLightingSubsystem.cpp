@@ -35,6 +35,16 @@ static TAutoConsoleVariable<int32> CVarRetroFullbright(
 	TEXT("1 = override GlobalAmbient with white on all retro materials so dark areas are navigable (Quake r_fullbright)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarRetroDiffuseMode(
+	TEXT("RetroLighting.DiffuseMode"),
+	0,
+	TEXT("Normal-facing term applied to retro lights (experimental).\n")
+	TEXT("  0 = None (default) — position-only falloff, the original look.\n")
+	TEXT("  1 = Half Lambert — (N.L * 0.5 + 0.5)^2, never fully dark.\n")
+	TEXT("  2 = Lambert — saturate(N.L), for comparison.\n")
+	TEXT("Ambient companion entries and anti-lights always stay omnidirectional."),
+	ECVF_Default);
+
 #if WITH_EDITOR
 bool URetroLightingSubsystem::bEditorViewportUnlit = false;
 #endif
@@ -298,6 +308,21 @@ void URetroLightingSubsystem::Tick(float DeltaTime)
 	}
 
 	StyleClock += DeltaTime;
+	// Banked (not assigned) so frames whose upload bails early — e.g. the MPC
+	// asset not resolved yet — still count toward the slot crossfades.
+	PendingFadeDelta += DeltaTime;
+
+	// Light-linked audio and brightness-step events run off the same clock as
+	// the render upload so they land in step with the light. All registered
+	// lights, not just the ones that survive culling — an off-screen light
+	// should still hum and blink.
+	for (const TWeakObjectPtr<URetroLightComponent>& WeakLight : RegisteredLights)
+	{
+		if (URetroLightComponent* Light = WeakLight.Get())
+		{
+			Light->TickStyleOutput(StyleClock);
+		}
+	}
 	UpdateEnvironment();
 
 	// Editor worlds have no BeginPlay; re-scan periodically so lights edited
@@ -373,10 +398,23 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 	}
 
 	// Gather enabled runtime lights, fade them out by view distance to free
-	// slots, and fill the channel nearest-first when the budget overflows.
+	// slots, and fill the channel by estimated view contribution when the
+	// budget overflows. Main-view selection adds hysteresis (slot holders win
+	// near-ties) and a crossfade on slot wins/losses so churn never pops;
+	// capture views are one-shot renders around their own origin and select
+	// purely by score at full strength.
 	const URetroLightingSettings* Settings = GetDefault<URetroLightingSettings>();
 	const float CullDistance = Settings->LightCullDistance;
 	const float FadeBand = FMath::Max(Settings->LightFadeBand, 1.f);
+	const bool bMainView = !ViewOriginOverride.IsSet();
+
+	// Distance floor so a light on top of the camera doesn't score infinite,
+	// score bonus that keeps current slot holders ahead in near-ties, and the
+	// slots ordinary winners leave free so evicted lights can crossfade out
+	// even when the budget is full. Never-cull lights may use the headroom.
+	const float MinScoreDistance = 100.f;
+	const float ResidentScoreBonus = 1.25f;
+	const int32 TransitionHeadroom = 4;
 
 	FVector ViewOrigin = FVector::ZeroVector;
 	bool bHasView = false;
@@ -398,7 +436,10 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 		URetroLightComponent* Light = nullptr;
 		float Fade = 1.f;
 		float EdgeDistance = 0.f; // view distance minus outermost radius
+		float Score = 0.f;        // estimated view contribution — slot priority
+		float SlotFade = 1.f;     // slot-transition crossfade (main view only)
 		bool bNeverCull = false;
+		bool bSelected = false;
 	};
 	TArray<FCandidate> Candidates;
 	Candidates.Reserve(RegisteredLights.Num());
@@ -442,6 +483,21 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 					}
 				}
 			}
+
+			// Estimated contribution at the view: base intensity (style clock
+			// excluded so flicker patterns don't reorder slots every 0.1s)
+			// times color luminance over squared distance; ambient companions
+			// add their wash. Distance alone ranks a nearby candle over a
+			// bright fixture a step farther — this keeps what the eye would miss.
+			const float Luminance = Light->Color.GetLuminance();
+			const float AmbientBoost = Light->bAmbientLight ? 1.f + Light->AmbientIntensityScale : 1.f;
+			const float ScoreDistance = FMath::Max(Candidate.EdgeDistance, MinScoreDistance);
+			Candidate.Score = Light->Intensity * Luminance * AmbientBoost * Candidate.Fade
+				/ (ScoreDistance * ScoreDistance);
+			if (bMainView && SlotFades.FindRef(Light) > 0.f)
+			{
+				Candidate.Score *= ResidentScoreBonus;
+			}
 			Candidates.Add(Candidate);
 		}
 	}
@@ -453,12 +509,12 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 		SET_DWORD_STAT(STAT_RetroLightingDistanceCulledLights, NumDistanceCulled);
 	}
 
-	// Never-cull lights win slots first; ordinary lights remain nearest-first.
+	// Never-cull lights win slots first; ordinary lights rank by contribution.
 	{
 		SCOPE_CYCLE_COUNTER(STAT_RetroLightingSortCandidates);
 		Candidates.Sort([](const FCandidate& A, const FCandidate& B)
 		{
-			return A.bNeverCull != B.bNeverCull ? A.bNeverCull : A.EdgeDistance < B.EdgeDistance;
+			return A.bNeverCull != B.bNeverCull ? A.bNeverCull : A.Score > B.Score;
 		});
 	}
 
@@ -473,32 +529,92 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 	int32 NumLights = 0;
 	int32 NumSkipped = 0;
 
-	// Entries in the last RankFadeBand slots scale toward zero, so when the
-	// budget overflows the farthest lights dim away instead of popping when
-	// they lose the slot race. Only meaningful when candidates are sorted.
-	const int32 RankFadeBand = 8;
+	// Rides along in each entry's axis row (see RetroLightingChannel.h) rather
+	// than in Meta, so individual entries can opt out — the ambient companions
+	// below stay omnidirectional whatever the mode is.
+	const float DiffuseMode = static_cast<float>(
+		FMath::Clamp(CVarRetroDiffuseMode.GetValueOnGameThread(), 0, 2));
 
-	SCOPE_CYCLE_COUNTER(STAT_RetroLightingPackAndUpload);
-	for (const FCandidate& Candidate : Candidates)
+	// Selection pass: winners reserve entries best-score-first. On the main
+	// view ordinary winners stop TransitionHeadroom short of the cap so lights
+	// they evict keep an entry to crossfade out in; never-cull lights (sorted
+	// first) may fill every slot.
+	const int32 OrdinaryCap = bMainView
+		? MAX_RETRO_LIGHTS - TransitionHeadroom
+		: MAX_RETRO_LIGHTS;
+	int32 NumReserved = 0;
+	for (FCandidate& Candidate : Candidates)
 	{
-		URetroLightComponent* Light = Candidate.Light;
 		// The ambient companion (bAmbientLight) is a second entry: same spot,
 		// bigger and dimmer — hot core + room wash from one placed light.
-		const int32 EntriesNeeded = Light->bAmbientLight ? 2 : 1;
-		if (NumLights + EntriesNeeded > MAX_RETRO_LIGHTS)
+		const int32 EntriesNeeded = Candidate.Light->bAmbientLight ? 2 : 1;
+		const int32 Cap = Candidate.bNeverCull ? MAX_RETRO_LIGHTS : OrdinaryCap;
+		if (NumReserved + EntriesNeeded > Cap)
 		{
 			++NumSkipped;
-			continue; // A smaller light later in the list may still fit.
+			continue; // A single-entry light later in the list may still fit.
 		}
+		NumReserved += EntriesNeeded;
+		Candidate.bSelected = true;
+	}
 
-		const float RankFade = bHasView && !Candidate.bNeverCull
-			? FMath::Clamp(static_cast<float>(MAX_RETRO_LIGHTS - NumLights) / RankFadeBand, 0.f, 1.f)
-			: 1.f;
+	// Advance the slot crossfades: winners ramp in, losers ramp out and keep
+	// rendering (in the headroom) until they reach zero. Only the frame's
+	// first main-view upload consumes banked time — the post-capture restore
+	// re-runs with a zero step and reproduces identical fades.
+	if (bMainView)
+	{
+		const float TransitionTime = Settings->LightTransitionTime;
+		const float FadeStep = TransitionTime > 0.f ? PendingFadeDelta / TransitionTime : 1.f;
+		PendingFadeDelta = 0.f;
 
+		TSet<TWeakObjectPtr<URetroLightComponent>> SelectedSet;
+		for (FCandidate& Candidate : Candidates)
+		{
+			if (!Candidate.bSelected)
+			{
+				continue;
+			}
+			SelectedSet.Add(Candidate.Light);
+			float& SlotFade = SlotFades.FindOrAdd(Candidate.Light);
+			SlotFade = Candidate.bNeverCull ? 1.f : FMath::Min(SlotFade + FadeStep, 1.f);
+			Candidate.SlotFade = SlotFade;
+		}
+		for (auto It = SlotFades.CreateIterator(); It; ++It)
+		{
+			if (!It->Key.IsValid())
+			{
+				It.RemoveCurrent();
+				continue;
+			}
+			if (SelectedSet.Contains(It->Key))
+			{
+				continue;
+			}
+			It->Value -= FadeStep;
+			if (It->Value <= 0.f)
+			{
+				It.RemoveCurrent();
+			}
+		}
+		for (FCandidate& Candidate : Candidates)
+		{
+			if (!Candidate.bSelected)
+			{
+				Candidate.SlotFade = SlotFades.FindRef(Candidate.Light);
+			}
+		}
+	}
+
+	SCOPE_CYCLE_COUNTER(STAT_RetroLightingPackAndUpload);
+	const auto PackCandidate = [&](const FCandidate& Candidate)
+	{
+		URetroLightComponent* Light = Candidate.Light;
 		const FVector Pos = Light->GetComponentLocation();
 		const float StyleScale = Light->EvaluateStyle(StyleClock);
 		const float Sign = Light->bNegative ? -1.f : 1.f;
-		const FLinearColor Col = Light->Color * (Light->Intensity * StyleScale * Candidate.Fade * RankFade * Sign);
+		const FLinearColor Col = Light->Color *
+			(Light->Intensity * StyleScale * Candidate.Fade * Candidate.SlotFade * Sign);
 		const float SignedExponent = Light->GetSignedFalloffExponent();
 
 		// Spotlight cone, packed into the extras/axis rows. w = flag; when off the
@@ -513,7 +629,7 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 		SetRow(NumLights, 1, FLinearColor(Col.R, Col.G, Col.B, SignedExponent));
 		SetRow(NumLights, 2, FLinearColor(Light->VerticalFalloff, CosInner, CosOuter, SpotFlag));
 		SetRow(NumLights, 3, FLinearColor(
-			static_cast<float>(Dir.X), static_cast<float>(Dir.Y), static_cast<float>(Dir.Z), 0.f));
+			static_cast<float>(Dir.X), static_cast<float>(Dir.Y), static_cast<float>(Dir.Z), DiffuseMode));
 		++NumLights;
 
 		if (Light->bAmbientLight)
@@ -527,8 +643,33 @@ void URetroLightingSubsystem::UploadLightData(int32 ViewMask, TOptional<FVector>
 				Light->Radius * Light->AmbientRadiusScale));
 			SetRow(NumLights, 1, FLinearColor(AmbCol.R, AmbCol.G, AmbCol.B, SignedExponent));
 			SetRow(NumLights, 2, FLinearColor(Light->VerticalFalloff, 1.f, 1.f, 0.f));
+			// Diffuse mode 0: a bounce wash arrives from everywhere, so facing
+			// it away from the fixture would just re-darken what it is there to fill.
 			SetRow(NumLights, 3, FLinearColor(0.f, 0.f, 0.f, 0.f));
 			++NumLights;
+		}
+	};
+
+	for (const FCandidate& Candidate : Candidates)
+	{
+		if (Candidate.bSelected)
+		{
+			PackCandidate(Candidate);
+		}
+	}
+	// Evicted-but-still-fading lights fill whatever is left (usually the
+	// reserved headroom), best-score-first. Dropping one that no longer fits
+	// is fine — it is already partway to zero.
+	if (bMainView)
+	{
+		for (const FCandidate& Candidate : Candidates)
+		{
+			const int32 EntriesNeeded = Candidate.Light->bAmbientLight ? 2 : 1;
+			if (!Candidate.bSelected && Candidate.SlotFade > 0.f &&
+				NumLights + EntriesNeeded <= MAX_RETRO_LIGHTS)
+			{
+				PackCandidate(Candidate);
+			}
 		}
 	}
 

@@ -91,6 +91,16 @@ private:
 	UPROPERTY(Transient)
 	TObjectPtr<UMaterialParameterCollection> LightDataCollection;
 
+	/** Per-light slot-transition crossfade on the main view: ramps up while a
+	    light holds a budget slot, down after it loses one (it lingers in the
+	    reserved headroom slots while fading), removed at zero. A nonzero entry
+	    also grants the hysteresis score bonus so slot holders win near-ties. */
+	TMap<TWeakObjectPtr<URetroLightComponent>, float> SlotFades;
+	/** DeltaTime banked by Tick for the next main-view upload's fade advance.
+	    Consumed (zeroed) there so capture views and the post-capture restore
+	    upload reproduce the frame's fades instead of advancing them again. */
+	float PendingFadeDelta = 0.f;
+
 	double StyleClock = 0.0;
 	/** Reentrancy guard for RenderViewWithLighting. */
 	bool bInPerViewRender = false;

@@ -1,5 +1,6 @@
 #include "RetroLightComponent.h"
 #include "RetroLightingSubsystem.h"
+#include "Components/AudioComponent.h"
 #include "CollisionQueryParams.h"
 #include "Engine/HitResult.h"
 #include "Engine/World.h"
@@ -24,6 +25,30 @@ float URetroLightComponent::EvaluateStyle(double StyleTimeSeconds) const
 	}
 	// 'a' = 0, 'm' = 1.0, 'z' ~= 2.08.
 	return static_cast<float>(C - TEXT('a')) / 12.f;
+}
+
+void URetroLightComponent::TickStyleOutput(double StyleTimeSeconds)
+{
+	const float Output = bEnabled ? EvaluateStyle(StyleTimeSeconds) : 0.f;
+
+	UAudioComponent* Audio = CachedAudioComponent.Get();
+	if (!Audio)
+	{
+		Audio = Cast<UAudioComponent>(AudioComponent.GetComponent(GetOwner()));
+		CachedAudioComponent = Audio;
+	}
+	if (Audio)
+	{
+		Audio->SetVolumeMultiplier(Output * AudioVolumeScale);
+	}
+
+	// -1 sentinel: don't fire for the first sample after registration — nothing
+	// "changed", the light just came into existence at that brightness.
+	if (LastStyleOutput >= 0.f && Output != LastStyleOutput)
+	{
+		OnBrightnessChanged.Broadcast(Output, LastStyleOutput);
+	}
+	LastStyleOutput = Output;
 }
 
 FVector URetroLightComponent::GetAmbientWashLocation()
@@ -85,3 +110,12 @@ void URetroLightComponent::OnUnregister()
 	}
 	Super::OnUnregister();
 }
+
+#if WITH_EDITOR
+void URetroLightComponent::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	// The picker may now point at a different component; re-resolve next update.
+	CachedAudioComponent = nullptr;
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+}
+#endif

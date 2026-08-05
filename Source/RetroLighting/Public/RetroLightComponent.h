@@ -2,8 +2,15 @@
 
 #include "CoreMinimal.h"
 #include "Components/SceneComponent.h"
+#include "Engine/EngineTypes.h"
 #include "RetroViewChannel.h"
 #include "RetroLightComponent.generated.h"
+
+class UAudioComponent;
+
+/** See URetroLightComponent::OnBrightnessChanged. */
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FRetroLightBrightnessChanged,
+	float, NewBrightness, float, OldBrightness);
 
 UENUM(BlueprintType)
 enum class ERetroLightFalloff : uint8
@@ -161,6 +168,40 @@ public:
 		meta = (ClampMin = "0.0", ClampMax = "4.0", EditCondition = "bAmbientLight"))
 	float AmbientIntensityScale = 0.25f;
 
+	/**
+	 * Optional audio component (on this actor) whose volume follows the light:
+	 * silent while the light is off, scaled by the LightStyle brightness while
+	 * on — a flickering light gets a matching flickering hum. Driven every
+	 * frame off the same style clock the renderer uses, so light and sound
+	 * step together.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Retro Light|Audio",
+		meta = (UseComponentPicker, AllowedClasses = "/Script/Engine.AudioComponent"))
+	FComponentReference AudioComponent;
+
+	/** Volume multiplier applied on top of the on/off + style scale. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Retro Light|Audio",
+		meta = (ClampMin = "0.0", ClampMax = "4.0"))
+	float AudioVolumeScale = 1.f;
+
+	/**
+	 * Fires whenever the light's effective brightness (on-state × LightStyle)
+	 * steps to a new value: each style-frame change, plus enable/disable.
+	 * Steady lights only fire on enable/disable. Runs off the renderer's style
+	 * clock, so it lands on the same frame the visual change does — bind this
+	 * to play a fluorescent blink sound, spawn a spark, etc. NewBrightness of
+	 * 0 means the light just went dark; compare with OldBrightness to react
+	 * only to upward or downward steps.
+	 */
+	UPROPERTY(BlueprintAssignable, Category = "Retro Light")
+	FRetroLightBrightnessChanged OnBrightnessChanged;
+
+	/**
+	 * Per-tick style output: pushes volume into the linked audio component and
+	 * broadcasts OnBrightnessChanged on steps. Called by the subsystem.
+	 */
+	void TickStyleOutput(double StyleTimeSeconds);
+
 	/** Evaluate this light's style pattern at the given style-clock time. 1.0 when steady. */
 	float EvaluateStyle(double StyleTimeSeconds) const;
 
@@ -177,8 +218,14 @@ public:
 protected:
 	virtual void OnRegister() override;
 	virtual void OnUnregister() override;
+#if WITH_EDITOR
+	virtual void PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent) override;
+#endif
 
 private:
+	TWeakObjectPtr<UAudioComponent> CachedAudioComponent;
+	/** Last effective brightness seen by TickStyleOutput; -1 = not yet sampled. */
+	float LastStyleOutput = -1.f;
 	FVector CachedWashLocation = FVector::ZeroVector;
 	FVector CachedWashOrigin = FVector::ZeroVector;
 	FVector CachedWashDir = FVector::ForwardVector;
